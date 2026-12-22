@@ -1,0 +1,261 @@
+From 9ed2cf50719b7e4f2bb4bd0365026b42afca4909 Mon Sep 17 00:00:00 2001
+From: Kios Antares <23299592+KiosAntares@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 19:11:38 +0100
+Subject: [PATCH 2/2] t/common: Add Pico Neo 3 Link builder
+
+Finds the headset in the prober's USB device list, opens its HID
+interface through the prober and passes on the USB serial number.
+---
+ src/xrt/targets/common/CMakeLists.txt         |   8 +
+ .../targets/common/target_builder_interface.h |  12 ++
+ src/xrt/targets/common/target_builder_pico.c  | 166 ++++++++++++++++++
+ src/xrt/targets/common/target_lists.c         |   4 +
+ 4 files changed, 190 insertions(+)
+ create mode 100644 src/xrt/targets/common/target_builder_pico.c
+
+diff --git a/src/xrt/targets/common/CMakeLists.txt b/src/xrt/targets/common/CMakeLists.txt
+index 4269c961..34d2706b 100644
+--- a/src/xrt/targets/common/CMakeLists.txt
++++ b/src/xrt/targets/common/CMakeLists.txt
+@@ -35,6 +35,10 @@ if(XRT_BUILD_DRIVER_PSVR OR XRT_BUILD_DRIVER_PSMV)
+ 	target_sources(target_lists PRIVATE target_builder_rgb_tracking.c)
+ endif()
+ 
++if(XRT_BUILD_DRIVER_PICO)
++	target_sources(target_lists PRIVATE target_builder_pico.c)
++endif()
++
+ if(XRT_BUILD_DRIVER_PSVR2)
+ 	target_sources(target_lists PRIVATE target_builder_psvr2.c)
+ endif()
+@@ -162,6 +166,10 @@ if(XRT_BUILD_DRIVER_PSVR)
+ 	target_link_libraries(target_lists PRIVATE drv_psvr)
+ endif()
+ 
++if(XRT_BUILD_DRIVER_PICO)
++	target_link_libraries(target_lists PRIVATE drv_pico)
++endif()
++
+ if(XRT_BUILD_DRIVER_PSVR2)
+ 	target_link_libraries(target_lists PRIVATE drv_psvr2)
+ endif()
+diff --git a/src/xrt/targets/common/target_builder_interface.h b/src/xrt/targets/common/target_builder_interface.h
+index e36c1dd0..aa158d32 100644
+--- a/src/xrt/targets/common/target_builder_interface.h
++++ b/src/xrt/targets/common/target_builder_interface.h
+@@ -43,6 +43,10 @@ extern "C" {
+ #define T_BUILDER_QWERTY
+ #endif
+ 
++#if defined(XRT_BUILD_DRIVER_PICO) || defined(XRT_DOXYGEN)
++#define T_BUILDER_PICO
++#endif
++
+ #if defined(XRT_BUILD_DRIVER_PSVR2) || defined(XRT_DOXYGEN)
+ #define T_BUILDER_PSVR2
+ #endif
+@@ -110,6 +114,14 @@ struct xrt_builder *
+ t_builder_north_star_create(void);
+ #endif
+ 
++#ifdef T_BUILDER_PICO
++/*!
++ * Builder for the Pico Neo 3 Link, @ref drv_pico.
++ */
++struct xrt_builder *
++t_builder_pico_create(void);
++#endif
++
+ #ifdef T_BUILDER_PSVR2
+ /*!
+  * The PS VR2 driver builder.
+diff --git a/src/xrt/targets/common/target_builder_pico.c b/src/xrt/targets/common/target_builder_pico.c
+new file mode 100644
+index 00000000..50f702de
+--- /dev/null
++++ b/src/xrt/targets/common/target_builder_pico.c
+@@ -0,0 +1,166 @@
++// Copyright 2026, Kios Antares.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  Builder for the Pico Neo 3 Link.
++ * @author Kios Antares <23299592+KiosAntares@users.noreply.github.com>
++ * @ingroup xrt_iface
++ */
++
++#include "xrt/xrt_config_drivers.h"
++#include "xrt/xrt_prober.h"
++
++#include "hid/h_hid.h"
++
++#include "util/u_builder_search.h"
++#include "util/u_debug.h"
++#include "util/u_logging.h"
++#include "util/u_misc.h"
++#include "util/u_trace_marker.h"
++
++#include "target_builder_helpers.h"
++#include "target_builder_interface.h"
++
++#include "pico/pico_interface.h"
++
++#include <stdlib.h>
++
++#ifndef XRT_BUILD_DRIVER_PICO
++#error "Must only be built with XRT_BUILD_DRIVER_PICO set"
++#endif
++
++
++/*
++ *
++ * Misc stuff.
++ *
++ */
++
++DEBUG_GET_ONCE_LOG_OPTION(pico_builder_log, "PICO_LOG", U_LOGGING_INFO)
++
++#define PICO_BUILDER_ERROR(...) U_LOG_IFL_E(debug_get_log_option_pico_builder_log(), __VA_ARGS__)
++
++static const char *driver_list[] = {
++    "pico",
++};
++
++
++/*
++ *
++ * Member functions.
++ *
++ */
++
++static xrt_result_t
++pico_estimate_system(struct xrt_builder *xb,
++                     cJSON *config,
++                     struct xrt_prober *xp,
++                     struct xrt_builder_estimate *estimate)
++{
++	struct xrt_prober_device **xpdevs = NULL;
++	size_t xpdev_count = 0;
++
++	U_ZERO(estimate);
++
++	xrt_result_t xret = xrt_prober_lock_list(xp, &xpdevs, &xpdev_count);
++	if (xret != XRT_SUCCESS) {
++		return xret;
++	}
++
++	struct xrt_prober_device *dev =
++	    u_builder_find_prober_device(xpdevs, xpdev_count, PICO_VID, PICO_PID, XRT_BUS_TYPE_USB);
++	if (dev != NULL) {
++		estimate->certain.head = true;
++		estimate->certain.dof6 = true;
++	}
++
++	return xrt_prober_unlock_list(xp, &xpdevs);
++}
++
++static xrt_result_t
++pico_open_system_impl(struct xrt_builder *xb,
++                      cJSON *config,
++                      struct xrt_prober *xp,
++                      struct xrt_tracking_origin *origin,
++                      struct xrt_system_devices *xsysd,
++                      struct xrt_frame_context *xfctx,
++                      struct t_builder_options *tbo)
++{
++	struct xrt_prober_device **xpdevs = NULL;
++	size_t xpdev_count = 0;
++	struct h_hid_device *hid = NULL;
++	unsigned char serial[XRT_DEVICE_NAME_LEN] = {0};
++
++	DRV_TRACE_MARKER();
++
++	xrt_result_t xret = xrt_prober_lock_list(xp, &xpdevs, &xpdev_count);
++	if (xret != XRT_SUCCESS) {
++		return xret;
++	}
++
++	struct xrt_prober_device *dev =
++	    u_builder_find_prober_device(xpdevs, xpdev_count, PICO_VID, PICO_PID, XRT_BUS_TYPE_USB);
++	if (dev != NULL) {
++		if (xrt_prober_open_hid_interface(xp, dev, PICO_HID_IFACE, &hid) != 0) {
++			PICO_BUILDER_ERROR("Failed to open the Pico Neo 3 Link HID interface");
++			hid = NULL;
++		}
++		xrt_prober_get_string_descriptor(xp, dev, XRT_PROBER_STRING_SERIAL_NUMBER, serial, sizeof(serial) - 1);
++	}
++
++	xret = xrt_prober_unlock_list(xp, &xpdevs);
++	if (xret != XRT_SUCCESS) {
++		if (hid != NULL) {
++			h_hid_destroy(hid);
++		}
++		return xret;
++	}
++
++	if (hid == NULL) {
++		return XRT_ERROR_DEVICE_CREATION_FAILED;
++	}
++
++	// Takes ownership of the HID device.
++	struct xrt_device *head = pico_hmd_create(hid, (const char *)serial);
++	if (head == NULL) {
++		return XRT_ERROR_DEVICE_CREATION_FAILED;
++	}
++
++	xsysd->static_xdevs[xsysd->static_xdev_count++] = head;
++	tbo->head = head;
++
++	return XRT_SUCCESS;
++}
++
++static void
++pico_destroy(struct xrt_builder *xb)
++{
++	free(xb);
++}
++
++
++/*
++ *
++ * 'Exported' functions.
++ *
++ */
++
++struct xrt_builder *
++t_builder_pico_create(void)
++{
++	struct t_builder *ub = U_TYPED_CALLOC(struct t_builder);
++
++	// xrt_builder fields.
++	ub->base.estimate_system = pico_estimate_system;
++	ub->base.open_system = t_builder_open_system_static_roles;
++	ub->base.destroy = pico_destroy;
++	ub->base.identifier = "pico";
++	ub->base.name = "Pico Neo 3 Link";
++	ub->base.driver_identifiers = driver_list;
++	ub->base.driver_identifier_count = ARRAY_SIZE(driver_list);
++
++	// t_builder fields.
++	ub->open_system_static_roles = pico_open_system_impl;
++
++	return &ub->base;
++}
+diff --git a/src/xrt/targets/common/target_lists.c b/src/xrt/targets/common/target_lists.c
+index 78efb9b3..6f1a5884 100644
+--- a/src/xrt/targets/common/target_lists.c
++++ b/src/xrt/targets/common/target_lists.c
+@@ -132,6 +132,10 @@ xrt_builder_create_func_t target_builder_list[] = {
+     rift_s_builder_create,
+ #endif // XRT_BUILD_DRIVER_RIFT_S
+ 
++#ifdef T_BUILDER_PICO
++    t_builder_pico_create,
++#endif // T_BUILDER_PICO
++
+ #ifdef XRT_BUILD_DRIVER_PSVR2
+     t_builder_psvr2_create,
+ #endif // XRT_BUILD_DRIVER_PSVR2
+-- 
+2.56.1
+

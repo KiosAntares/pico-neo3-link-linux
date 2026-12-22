@@ -1,0 +1,42 @@
+== DP-3 (/sys/class/drm/card1-DP-3) at 2026-12-22T17:52:01+01:00
+status: connected   modes (as the kernel sees them, override applied): 1920x3664 
+aux: drm_dp_aux2   i2c: i2c-11
+drm.edid_firmware=DP-3:edid/pico-hmd.bin
+== DPCD (native AUX)
+receiver caps                      000000:  12 14 c4 81 01 00 01 80 02 00 04 00 00 00 84 00 
+extended receiver caps (DP1.4)     002200:  14 14 c4 81 01 00 01 80 02 00 04 00 00 00 84 00 
+DSC caps (0x60 bit0 = DSC)         000060:  01 21 00 14 28 00 00 80 00 17 0e dd 08 00 00 00 
+DSC caps cont.                     000070:  00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 
+FEC caps                           000090:  0f 00 
+link: LINK_BW_SET LANE_COUNT_SET   000100:  14 84 
+DSC_ENABLE                         000160:  00 
+sink IEEE OUI / device id          000400:  00 00 00 00 00 00 00 00 00 00 00 00 
+-> receiver caps: DPCD rev 1.2, max HBR2 5.4 Gbps x 4 lanes = 17.28 Gbps payload
+-> extended receiver caps (DP1.4): DPCD rev 1.4, max HBR2 5.4 Gbps x 4 lanes = 17.28 Gbps payload
+-> DSC supported: yes (DSC rev 2.1)
+-> current link: HBR2 5.4 Gbps x 4 lanes
+== raw EDID over /dev/i2c-11 (E-DDC, address 0x50, segment pointer 0x30)
+256 bytes, 1 extension block(s), header ok: True
+block 1: tag 0x70 (DisplayID)
+  DisplayID type I: 1920x3664 @ 90.044 Hz, pixel clock 723.74 MHz
+saved captures/dp-probe-72-20261222-175201.edid.bin (decode fully: nix run nixpkgs#edid-decode -- captures/dp-probe-72-20261222-175201.edid.bin)
+== amdgpu debugfs /sys/kernel/debug/dri/1/DP-3
+tools/pico-dp-probe.sh: line 146: warning: command substitution: ignored null byte in input
+link_settings        Current:  4  0x14  0  Verified:  4  0x14  16  Reported:  4  0x14  16  Preferred:  0  0x0  0 
+tools/pico-dp-probe.sh: line 146: warning: command substitution: ignored null byte in input
+dsc_clock_en         0 
+tools/pico-dp-probe.sh: line 146: warning: command substitution: ignored null byte in input
+dsc_slice_width      0 
+tools/pico-dp-probe.sh: line 146: warning: command substitution: ignored null byte in input
+dsc_slice_height     0 
+tools/pico-dp-probe.sh: line 146: warning: command substitution: ignored null byte in input
+dsc_bits_per_pixel   0 
+tools/pico-dp-probe.sh: line 146: warning: command substitution: ignored null byte in input
+dsc_pic_width        0 
+tools/pico-dp-probe.sh: line 146: warning: command substitution: ignored null byte in input
+dsc_pic_height       0 
+tools/pico-dp-probe.sh: line 146: warning: command substitution: ignored null byte in input
+dsc_chunk_size       0 
+tools/pico-dp-probe.sh: line 146: warning: command substitution: ignored null byte in input
+dsc_slice_bpg        0 
+saved captures/dp-probe-72-20261222-175201.txt

@@ -1,0 +1,5 @@
+# Decompiler output from re/tools/decompile.sh: derived from proprietary code, never commit
+re/private/
+
+__pycache__/
+*.pyc

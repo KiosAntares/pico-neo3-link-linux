@@ -1,0 +1,934 @@
+From b88e711d19f76441a6fedd67f300921c7337a63c Mon Sep 17 00:00:00 2001
+From: Kios Antares <23299592+KiosAntares@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 19:11:28 +0100
+Subject: [PATCH 1/2] d/pico: Add Pico Neo 3 Link HMD driver
+
+The Pico Neo 3 Link is a standalone headset with a PC mode: plugged in
+over DisplayPort and USB, it shows the PC's image on its panels and
+reports its own inside-out tracked pose over USB HID.
+
+The driver opens the HID interface, sends the reports that start the pose
+stream and reads the 200 Hz head pose, with the gyro's angular velocity
+and a device timestamp that is mapped onto the host clock. The eye
+separation follows the headset's IPD slider.
+
+The lens model is the headset's own: an even polynomial in tan-angle with
+per-channel chromatic terms, and lens axes from the IPD zone and the
+per-unit calibration that the headset sends in its heartbeat. Both eyes
+share one 1920x3664 portrait surface, stacked and rotated.
+
+Controllers are not supported yet.
+---
+ CMakeLists.txt                        |   3 +
+ src/xrt/drivers/CMakeLists.txt        |  14 +
+ src/xrt/drivers/pico/pico_hmd.c       | 780 ++++++++++++++++++++++++++
+ src/xrt/drivers/pico/pico_interface.h |  57 ++
+ 4 files changed, 854 insertions(+)
+ create mode 100644 src/xrt/drivers/pico/pico_hmd.c
+ create mode 100644 src/xrt/drivers/pico/pico_interface.h
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 6a1a0d9d..e9b9b9cc 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -368,6 +368,7 @@ option_with_deps(XRT_BUILD_DRIVER_ILLIXR "Enable ILLIXR driver" DEPENDS ILLIXR_P
+ option_with_deps(XRT_BUILD_DRIVER_NS "Enable North Star driver" "NOT ANDROID")
+ option_with_deps(XRT_BUILD_DRIVER_OHMD "Enable OpenHMD driver" DEPENDS OPENHMD_FOUND)
+ option_with_deps(XRT_BUILD_DRIVER_OPENGLOVES "Enable OpenGloves driver" DEPENDS XRT_HAVE_LIBUDEV XRT_HAVE_BLUETOOTH)
++option_with_deps(XRT_BUILD_DRIVER_PICO "Enable Pico Neo 3 Link driver" DEPENDS XRT_HAVE_LINUX XRT_HAVE_INTERNAL_HID)
+ option_with_deps(XRT_BUILD_DRIVER_PSMV "Enable Playstation Move driver" DEPENDS XRT_HAVE_LINUX XRT_HAVE_INTERNAL_HID)
+ option_with_deps(XRT_BUILD_DRIVER_PSSENSE "Enable PlayStation Sense driver" DEPENDS XRT_HAVE_LINUX XRT_HAVE_INTERNAL_HID XRT_MODULE_CONSTELLATION_TRACKING)
+ option_with_deps(XRT_BUILD_DRIVER_PSVR "Enable PSVR HMD driver" DEPENDS XRT_HAVE_HIDAPI)
+@@ -515,6 +516,7 @@ list(
+ 	"STEAMVR_LIGHTHOUSE"
+ 	"SOLARXR"
+ 	"PIMAX_P2"
++	"PICO"
+ 	)
+ 
+ # Package name needs to be known by the native code itself.
+@@ -757,6 +759,7 @@ message(STATUS "#    DRIVER_ILLIXR:               ${XRT_BUILD_DRIVER_ILLIXR}")
+ message(STATUS "#    DRIVER_NS:                   ${XRT_BUILD_DRIVER_NS}")
+ message(STATUS "#    DRIVER_OHMD:                 ${XRT_BUILD_DRIVER_OHMD}")
+ message(STATUS "#    DRIVER_OPENGLOVES:           ${XRT_BUILD_DRIVER_OPENGLOVES}")
++message(STATUS "#    DRIVER_PICO:                 ${XRT_BUILD_DRIVER_PICO}")
+ message(STATUS "#    DRIVER_PSMV:                 ${XRT_BUILD_DRIVER_PSMV}")
+ message(STATUS "#    DRIVER_PSSENSE:              ${XRT_BUILD_DRIVER_PSSENSE}")
+ message(STATUS "#    DRIVER_PSVR:                 ${XRT_BUILD_DRIVER_PSVR}")
+diff --git a/src/xrt/drivers/CMakeLists.txt b/src/xrt/drivers/CMakeLists.txt
+index 5ab60b07..d7123c97 100644
+--- a/src/xrt/drivers/CMakeLists.txt
++++ b/src/xrt/drivers/CMakeLists.txt
+@@ -198,6 +198,20 @@ if(XRT_BUILD_DRIVER_OPENGLOVES)
+ 
+ endif()
+ 
++if(XRT_BUILD_DRIVER_PICO)
++	add_library(drv_pico STATIC pico/pico_hmd.c pico/pico_interface.h)
++	target_link_libraries(
++		drv_pico
++		PRIVATE
++			xrt-interfaces
++			aux_hid
++			aux_math
++			aux_os
++			aux_util
++		)
++	list(APPEND ENABLED_HEADSET_DRIVERS pico)
++endif()
++
+ if(XRT_BUILD_DRIVER_PSMV)
+ 	add_library(drv_psmv STATIC psmv/psmv_driver.c psmv/psmv_interface.h)
+ 	target_link_libraries(
+diff --git a/src/xrt/drivers/pico/pico_hmd.c b/src/xrt/drivers/pico/pico_hmd.c
+new file mode 100644
+index 00000000..2502ef97
+--- /dev/null
++++ b/src/xrt/drivers/pico/pico_hmd.c
+@@ -0,0 +1,780 @@
++// Copyright 2026, Kios Antares.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  Pico Neo 3 Link HMD: DisplayPort image, poses over its USB HID pipe.
++ * @author Kios Antares <23299592+KiosAntares@users.noreply.github.com>
++ * @ingroup drv_pico
++ */
++
++#include "xrt/xrt_device.h"
++
++#include "hid/h_hid.h"
++#include "os/os_threading.h"
++#include "os/os_time.h"
++
++#include "math/m_api.h"
++#include "math/m_mathinclude.h"
++#include "math/m_relation_history.h"
++
++#include "util/u_debug.h"
++#include "util/u_device.h"
++#include "util/u_distortion_mesh.h"
++#include "util/u_logging.h"
++#include "util/u_misc.h"
++#include "util/u_time.h"
++#include "util/u_trace_marker.h"
++#include "util/u_var.h"
++
++#include "pico_interface.h"
++
++#include <stdio.h>
++#include <string.h>
++
++
++/*
++ *
++ * Defines.
++ *
++ */
++
++DEBUG_GET_ONCE_LOG_OPTION(pico_log, "PICO_LOG", U_LOGGING_INFO)
++
++#define PICO_TRACE(p, ...) U_LOG_XDEV_IFL_T(&p->base, p->log_level, __VA_ARGS__)
++#define PICO_DEBUG(p, ...) U_LOG_XDEV_IFL_D(&p->base, p->log_level, __VA_ARGS__)
++#define PICO_INFO(p, ...) U_LOG_XDEV_IFL_I(&p->base, p->log_level, __VA_ARGS__)
++#define PICO_WARN(p, ...) U_LOG_XDEV_IFL_W(&p->base, p->log_level, __VA_ARGS__)
++#define PICO_ERROR(p, ...) U_LOG_XDEV_IFL_E(&p->base, p->log_level, __VA_ARGS__)
++
++/*
++ * HID reports, both directions: 64 bytes, report ID 0xAA, no feature reports.
++ * IN reports are typed by byte 2 (byte 1 is a status byte, not an identity):
++ * 0x01 is the HMD pose, 0x22 / 0x42 the controllers, type 3 (byte 2 >> 5) a
++ * ~1 Hz heartbeat with the lens calibration, type 4 the guardian boundary.
++ */
++#define PICO_REPORT_SIZE 64
++#define PICO_REPORT_ID 0xAA
++#define PICO_TYPE_HMD 0x01
++#define PICO_TYPE_HEARTBEAT 3
++
++/*
++ * HMD pose report, 200 Hz. The pose is already in OpenXR's convention: an
++ * (x, y, z, w) quaternion and a position in metres, +X right, +Y up, -Z
++ * forward, so it is copied as is.
++ */
++#define PICO_OFF_QUAT 3  //!< 4 x float32 LE
++#define PICO_OFF_POS 19  //!< 3 x float32 LE, metres
++#define PICO_OFF_GYRO 43 //!< 3 x int16 BE, 0.01 rad/s, head frame
++#define PICO_OFF_TIME 55 //!< uint64 BE, device clock in ns
++#define PICO_OFF_IPD 63  //!< IPD in metres = (b + 578) / 10000
++
++#define PICO_GYRO_SCALE 0.01f
++
++//! Heartbeat: 12 float32 LE of per-eye calibration in mm.
++#define PICO_HB_OFFSETS 5
++
++//! A sleeping headset repeats its last pose; one that stops changing is untracked.
++#define PICO_STALE_NS (500 * U_TIME_1MS_IN_NS)
++
++//! Never extrapolate further than this past the newest sample.
++#define PICO_PREDICT_MAX_NS (60 * U_TIME_1MS_IN_NS)
++
++//! Linear velocity is the position difference over this many 5 ms samples.
++#define PICO_VEL_BACK 2
++#define PICO_VEL_RING 4
++
++#define PICO_CALIBRATION_TIMEOUT_NS (2500 * U_TIME_1MS_IN_NS)
++
++//! Used when the headset does not report its IPD at startup: the middle stop.
++#define PICO_IPD_DEFAULT_M 0.0634f
++
++/*
++ * DisplayPort presents one 1920x3664 portrait surface: two 1920x1832 strips
++ * stacked vertically, the left eye at the bottom. The panels are mounted
++ * rotated, so each eye renders 1832 wide by 1920 tall and is rotated onto its
++ * strip.
++ */
++#define PICO_PANEL_W 1920
++#define PICO_PANEL_H 3664
++#define PICO_STRIP_H (PICO_PANEL_H / 2)
++#define PICO_EYE_W PICO_STRIP_H
++#define PICO_EYE_H PICO_PANEL_W
++
++/*
++ * The headset offers 72 Hz and, on GPUs with DSC, 90 Hz; the compositor uses
++ * the refresh rate of the mode it picks. This is only the initial value.
++ */
++#define PICO_FRAME_INTERVAL_NS (U_TIME_1S_IN_NS / 72)
++
++
++/*
++ *
++ * Optics.
++ *
++ * Constants from the headset's own lens and display configuration, applied the
++ * way Pico's PC (DisplayPort) driver does.
++ *
++ */
++
++//! metersPerTanAngleAtCenter.
++#define PICO_MPTA 0.040326f
++//! Per-eye panel size in metres (1832 x 1920 px at 773 dpi).
++#define PICO_EYE_W_M 0.0601812f
++#define PICO_EYE_H_M 0.06307f
++
++/*
++ * Lens polynomial: a panel point at tan-angle t from the lens axis shows the
++ * direction t * f(t), with f(t) = sum K_i * t^(2i).
++ */
++#define PICO_DIST_N 11
++static const float pico_distortion_k[PICO_DIST_N] = {
++    1.000000f, 0.346444f, 0.548571f, 0.012183f, 0.321964f, 0.808450f,
++    1.781837f, 0.000025f, 0.725699f, 0.739226f, 0.752608f,
++};
++
++/*
++ * The polynomial diverges past tan 0.9 (the panel corner is at 1.08). The round
++ * lens cannot show the corners anyway, so f is evaluated at most at this value;
++ * the corner samples then fall outside the texture and come out black.
++ */
++#define PICO_TAN_MAX 0.9f
++
++/*
++ * Chromatic aberration as a per-channel scale of the tan-angle:
++ *   red  = 1 + ca0 + ca4 * t + ca1 * t^2
++ *   blue = 1 + ca2 + ca5 * t + ca3 * t^2
++ */
++static const float pico_chromatic_ca[6] = {-0.002894f, -0.007057f, 0.006197f, 0.01459f, -0.007586f, 0.01529f};
++
++/*
++ * The IPD slider has three stops, which select a lens zone: <= 60 mm narrow,
++ * >= 65 mm wide, else middle. Each zone moves both lens axes by a fixed
++ * distance (2.5 mm towards the nose for narrow, 3 mm away from it for wide)
++ * plus that zone's four factory calibration values (mm), which the headset
++ * sends in its heartbeat, zones in narrow, middle, wide order.
++ *
++ * The millimetres become panel tan-angle as a fraction of the eye's width (x)
++ * or height (y), times the eye's height in tan-angle units, times a factor G of
++ * unknown meaning: Pico's PC driver's formulation, so 2.5 mm moves the axis by
++ * 2.54 mm on the panel.
++ */
++#define PICO_ZONE_NARROW_MAX_M 0.060f
++#define PICO_ZONE_WIDE_MIN_M 0.065f
++#define PICO_SHIFT_NARROW_MM 2.5f
++#define PICO_SHIFT_WIDE_MM (-3.0f)
++#define PICO_EYE_W_MM (PICO_EYE_W_M * 1000.0f)
++#define PICO_EYE_H_MM (PICO_EYE_H_M * 1000.0f)
++#define PICO_SHIFT_G 0.969858f
++//! Pixel pitch along the panel's 3664 px, metres.
++#define PICO_PITCH_M (2.0f * PICO_EYE_W_M / PICO_PANEL_H)
++//! Half the eye's height (1920 px at that pitch) in tan-angle units.
++#define PICO_SHIFT_K (PICO_EYE_H * 0.5f * PICO_PITCH_M / PICO_MPTA)
++
++
++/*
++ *
++ * Structs.
++ *
++ */
++
++/*!
++ * Lens model of one view.
++ */
++struct pico_view_optics
++{
++	//! Lens axis offset from the half-panel centre, in panel tan-angle.
++	float bx, by;
++	//! Half-angle tangents of the rendered texture around the lens axis.
++	float tan_l, tan_r, tan_u, tan_d;
++};
++
++/*!
++ * Pico Neo 3 Link HMD.
++ *
++ * @implements xrt_device
++ */
++struct pico_hmd
++{
++	struct xrt_device base;
++
++	struct h_hid_device *hid;
++	struct os_thread_helper oth;
++
++	//! Newest pose, guarded by oth's mutex.
++	struct xrt_pose pose;
++	//! Host time the pose last changed, 0 for never; guarded by oth's mutex.
++	int64_t last_change_ns;
++	//! IPD the headset reports, metres, 0 until seen; guarded by oth's mutex.
++	float hw_ipd_m;
++	//! Pose reports seen, for the debug UI.
++	uint64_t report_count;
++
++	//! Timestamped poses with velocities, for interpolation and prediction.
++	struct m_relation_history *history;
++
++	//! Heartbeat calibration, mm: per zone (left x, left y, right x, right y).
++	float offsets[12];
++	bool have_offsets;
++
++	struct pico_view_optics optics[2];
++
++	enum u_logging_level log_level;
++};
++
++static inline struct pico_hmd *
++pico_hmd(struct xrt_device *xdev)
++{
++	return (struct pico_hmd *)xdev;
++}
++
++/*!
++ * The reports that start the pose stream; until then the pipe only carries
++ * the guardian stream and the heartbeat. The third is "eo3" followed by 0.1f,
++ * 1.0f, 0.16f and int 1, whose meaning is not known.
++ */
++static const uint8_t pico_wake_reports[3][PICO_REPORT_SIZE] = {
++    {0xAA, 0x00, 0x00},
++    {0xAA, 0x00, 0x01},
++    {0xAA, 0x01, 0x65, 0x6F, 0x33, 0xCD, 0xCC, 0xCC, 0x3D, 0x00, 0x00, 0x80, 0x3F, 0x0A, 0xD7, 0x23, 0x3E, 0x01},
++};
++
++static inline float
++pico_ipd_from_byte(uint8_t b)
++{
++	return ((float)b + 578.0f) / 10000.0f;
++}
++
++static inline int16_t
++pico_read_i16_be(const uint8_t *buf)
++{
++	return (int16_t)((uint16_t)buf[0] << 8 | buf[1]);
++}
++
++static inline uint64_t
++pico_read_u64_be(const uint8_t *buf)
++{
++	uint64_t v = 0;
++	for (int i = 0; i < 8; i++) {
++		v = (v << 8) | buf[i];
++	}
++	return v;
++}
++
++
++/*
++ *
++ * Optics functions.
++ *
++ */
++
++static float
++pico_poly(float t)
++{
++	const float t2 = t * t;
++	float acc = 0.0f;
++	float pow_t = 1.0f;
++	for (int i = 0; i < PICO_DIST_N; i++) {
++		acc += pico_distortion_k[i] * pow_t;
++		pow_t *= t2;
++	}
++	return acc;
++}
++
++//! The texture tan-angle that the panel point at @p panel_tan shows.
++static float
++pico_texture_tan(float panel_tan)
++{
++	return panel_tan * pico_poly(fminf(panel_tan, PICO_TAN_MAX));
++}
++
++static xrt_result_t
++pico_hmd_compute_distortion(struct xrt_device *xdev, uint32_t view, float u, float v, struct xrt_uv_triplet *out_result)
++{
++	struct pico_hmd *p = pico_hmd(xdev);
++	const struct pico_view_optics *o = &p->optics[view];
++
++	// Panel point -> tan-angle from this view's lens axis.
++	const float tx = (u - 0.5f) * PICO_EYE_W_M / PICO_MPTA + o->bx;
++	const float ty = (v - 0.5f) * PICO_EYE_H_M / PICO_MPTA + o->by;
++	const float t = fminf(sqrtf(tx * tx + ty * ty), PICO_TAN_MAX);
++
++	const float f = pico_poly(t);
++	const float fr = f * (1.0f + pico_chromatic_ca[0] + pico_chromatic_ca[4] * t + pico_chromatic_ca[1] * t * t);
++	const float fb = f * (1.0f + pico_chromatic_ca[2] + pico_chromatic_ca[5] * t + pico_chromatic_ca[3] * t * t);
++
++	// The texture spans [-tan_l, tan_r] x [-tan_u, tan_d] around the lens axis.
++	const float sx = 1.0f / (o->tan_l + o->tan_r);
++	const float sy = 1.0f / (o->tan_u + o->tan_d);
++	const float cu = o->tan_l * sx;
++	const float cv = o->tan_u * sy;
++
++	out_result->r.x = cu + tx * fr * sx;
++	out_result->r.y = cv + ty * fr * sy;
++	out_result->g.x = cu + tx * f * sx;
++	out_result->g.y = cv + ty * f * sy;
++	out_result->b.x = cu + tx * fb * sx;
++	out_result->b.y = cv + ty * fb * sy;
++
++	return XRT_SUCCESS;
++}
++
++/*!
++ * Lens axes and render FOV per view, from the IPD zone and the calibration.
++ *
++ * Each side of a view's frustum is the panel edge on that side pushed through
++ * the lens polynomial, so the texture edge lands on the panel edge and the
++ * frustum is asymmetric wherever the lens axis is off the half-panel centre.
++ */
++static void
++pico_setup_optics(struct pico_hmd *p, float ipd_m)
++{
++	const char *zone_name = "middle";
++	float shift_mm = 0.0f;
++	size_t zone = 1;
++	if (ipd_m <= PICO_ZONE_NARROW_MAX_M) {
++		zone_name = "narrow";
++		shift_mm = PICO_SHIFT_NARROW_MM;
++		zone = 0;
++	} else if (ipd_m >= PICO_ZONE_WIDE_MIN_M) {
++		zone_name = "wide";
++		shift_mm = PICO_SHIFT_WIDE_MM;
++		zone = 2;
++	}
++
++	// Lens axis offsets as fractions of the eye's size. View 0 is the left eye;
++	// a positive shift moves both lens axes towards the nose.
++	const float *o = &p->offsets[4 * zone];
++	const float fx[2] = {(o[0] - shift_mm) / PICO_EYE_W_MM, (o[2] + shift_mm) / PICO_EYE_W_MM};
++	const float fy[2] = {o[1] / PICO_EYE_H_MM, o[3] / PICO_EYE_H_MM};
++
++	const float edge_x = (PICO_EYE_W_M / 2.0f) / PICO_MPTA;
++	const float edge_y = (PICO_EYE_H_M / 2.0f) / PICO_MPTA;
++
++	for (uint32_t i = 0; i < 2; i++) {
++		struct pico_view_optics *v = &p->optics[i];
++		v->bx = 2.0f * PICO_SHIFT_G * PICO_SHIFT_K * fx[i];
++		v->by = 2.0f * PICO_SHIFT_G * PICO_SHIFT_K * fy[i];
++		v->tan_l = pico_texture_tan(edge_x - v->bx);
++		v->tan_r = pico_texture_tan(edge_x + v->bx);
++		v->tan_u = pico_texture_tan(edge_y - v->by);
++		v->tan_d = pico_texture_tan(edge_y + v->by);
++	}
++
++	const float rad_to_deg = (float)(180.0 / M_PI);
++	PICO_INFO(p, "IPD %.1f mm: %s lens zone", ipd_m * 1000.0f, zone_name);
++	PICO_INFO(p, "FOV left eye %.1f + %.1f x %.1f + %.1f, right eye %.1f + %.1f x %.1f + %.1f deg",
++	          atanf(p->optics[0].tan_l) * rad_to_deg, atanf(p->optics[0].tan_r) * rad_to_deg,
++	          atanf(p->optics[0].tan_u) * rad_to_deg, atanf(p->optics[0].tan_d) * rad_to_deg,
++	          atanf(p->optics[1].tan_l) * rad_to_deg, atanf(p->optics[1].tan_r) * rad_to_deg,
++	          atanf(p->optics[1].tan_u) * rad_to_deg, atanf(p->optics[1].tan_d) * rad_to_deg);
++}
++
++static void
++pico_setup_views(struct pico_hmd *p)
++{
++	struct xrt_hmd_parts *hmd = p->base.hmd;
++
++	hmd->view_count = 2;
++	hmd->blend_modes[0] = XRT_BLEND_MODE_OPAQUE;
++	hmd->blend_mode_count = 1;
++
++	hmd->screens[0].w_pixels = PICO_PANEL_W;
++	hmd->screens[0].h_pixels = PICO_PANEL_H;
++	hmd->screens[0].nominal_frame_interval_ns = PICO_FRAME_INTERVAL_NS;
++
++	for (uint32_t i = 0; i < 2; i++) {
++		hmd->views[i].display.w_pixels = PICO_EYE_W;
++		hmd->views[i].display.h_pixels = PICO_EYE_H;
++		hmd->views[i].viewport.x_pixels = 0;
++		// Left eye (view 0) on the bottom strip.
++		hmd->views[i].viewport.y_pixels = i == 0 ? PICO_STRIP_H : 0;
++		hmd->views[i].viewport.w_pixels = PICO_PANEL_W;
++		hmd->views[i].viewport.h_pixels = PICO_STRIP_H;
++		hmd->views[i].rot = u_device_rotation_left;
++
++		hmd->distortion.fov[i].angle_left = -atanf(p->optics[i].tan_l);
++		hmd->distortion.fov[i].angle_right = atanf(p->optics[i].tan_r);
++		hmd->distortion.fov[i].angle_up = atanf(p->optics[i].tan_u);
++		hmd->distortion.fov[i].angle_down = -atanf(p->optics[i].tan_d);
++	}
++}
++
++
++/*
++ *
++ * HID reading.
++ *
++ */
++
++/*!
++ * Wait (up to 2.5 s) for one HMD report, for the IPD, and one heartbeat, for
++ * the calibration. Both shape the lens model. Runs before the read thread.
++ */
++static void
++pico_read_calibration(struct pico_hmd *p)
++{
++	uint8_t buf[PICO_REPORT_SIZE];
++	const int64_t deadline = os_monotonic_get_ns() + PICO_CALIBRATION_TIMEOUT_NS;
++	bool have_ipd = false;
++
++	while (!(have_ipd && p->have_offsets) && os_monotonic_get_ns() < deadline) {
++		int ret = h_hid_read(p->hid, buf, sizeof(buf), 100);
++		if (ret < 0) {
++			PICO_ERROR(p, "h_hid_read: %i", ret);
++			break;
++		}
++		if (ret < PICO_REPORT_SIZE || buf[0] != PICO_REPORT_ID) {
++			continue;
++		}
++
++		if (buf[2] == PICO_TYPE_HMD && !have_ipd) {
++			p->hw_ipd_m = pico_ipd_from_byte(buf[PICO_OFF_IPD]);
++			have_ipd = true;
++		} else if ((buf[2] >> 5) == PICO_TYPE_HEARTBEAT && !p->have_offsets) {
++			float f[12];
++			memcpy(f, buf + PICO_HB_OFFSETS, sizeof(f));
++			bool sane = true;
++			for (int i = 0; i < 12; i++) {
++				sane = sane && isfinite(f[i]) && fabsf(f[i]) < 2.0f;
++			}
++			if (sane) {
++				memcpy(p->offsets, f, sizeof(f));
++				p->have_offsets = true;
++			}
++		}
++	}
++
++	if (have_ipd) {
++		PICO_INFO(p, "Headset reports IPD %.1f mm", p->hw_ipd_m * 1000.0f);
++	} else {
++		PICO_WARN(p, "No HMD report within 2.5 s, assuming the middle IPD stop");
++	}
++
++	if (!p->have_offsets) {
++		// Factory data, unique per unit: centred lens axes are the least wrong guess.
++		PICO_WARN(p, "No calibration heartbeat within 2.5 s, lens axes uncalibrated");
++		U_ZERO_ARRAY(p->offsets);
++	}
++
++	// An all-zero middle zone means the first set applies to every zone.
++	bool zero_rest = true;
++	for (int i = 4; i < 8; i++) {
++		zero_rest = zero_rest && fabsf(p->offsets[i]) < 1e-4f;
++	}
++	if (zero_rest) {
++		memcpy(p->offsets + 4, p->offsets, 4 * sizeof(float));
++		memcpy(p->offsets + 8, p->offsets, 4 * sizeof(float));
++	}
++
++	PICO_DEBUG(p,
++	           "Calibration (mm, Lx Ly Rx Ry): narrow %+.3f %+.3f %+.3f %+.3f, middle %+.3f %+.3f %+.3f "
++	           "%+.3f, wide %+.3f %+.3f %+.3f %+.3f",
++	           p->offsets[0], p->offsets[1], p->offsets[2], p->offsets[3], p->offsets[4], p->offsets[5],
++	           p->offsets[6], p->offsets[7], p->offsets[8], p->offsets[9], p->offsets[10], p->offsets[11]);
++}
++
++/*!
++ * Map the device clock onto the host clock.
++ *
++ * The offset is the smallest (arrival - device time) seen over the last one to
++ * two seconds: the minimum strips the USB and scheduling delay, and the window
++ * follows the drift between the clocks (~60 ppm). Host arrival times alone
++ * jitter by about a millisecond.
++ */
++struct pico_clock
++{
++	int64_t cur_min, prev_min, bucket_start_ns, last_ns;
++};
++
++static int64_t
++pico_clock_map(struct pico_clock *c, int64_t device_ns, int64_t now_ns)
++{
++	const int64_t d = now_ns - device_ns;
++	if (d < c->cur_min) {
++		c->cur_min = d;
++	}
++	if (now_ns - c->bucket_start_ns > U_TIME_1S_IN_NS) {
++		c->prev_min = c->cur_min;
++		c->cur_min = d;
++		c->bucket_start_ns = now_ns;
++	}
++
++	int64_t t = device_ns + (c->prev_min < c->cur_min ? c->prev_min : c->cur_min);
++	if (t <= c->last_ns) {
++		t = c->last_ns + 1;
++	}
++	c->last_ns = t;
++	return t;
++}
++
++static void *
++pico_read_thread(void *ptr)
++{
++	struct pico_hmd *p = (struct pico_hmd *)ptr;
++	U_TRACE_SET_THREAD_NAME("Pico");
++
++	uint8_t buf[PICO_REPORT_SIZE];
++	// Pose bytes of the previous report: a sleeping headset repeats them exactly.
++	uint8_t previous[PICO_OFF_POS + 12 - PICO_OFF_QUAT] = {0};
++	struct pico_clock clock = {INT64_MAX, INT64_MAX, 0, 0};
++
++	// Recent samples, for the position-difference velocity.
++	struct
++	{
++		int64_t t;
++		struct xrt_vec3 position;
++	} ring[PICO_VEL_RING];
++	uint32_t ring_count = 0;
++
++	os_thread_helper_lock(&p->oth);
++	while (os_thread_helper_is_running_locked(&p->oth)) {
++		os_thread_helper_unlock(&p->oth);
++
++		int ret = h_hid_read(p->hid, buf, sizeof(buf), 100);
++		if (ret < 0) {
++			PICO_ERROR(p, "h_hid_read: %i", ret);
++			os_thread_helper_lock(&p->oth);
++			break;
++		}
++		if (ret < PICO_REPORT_SIZE || buf[0] != PICO_REPORT_ID || buf[2] != PICO_TYPE_HMD) {
++			os_thread_helper_lock(&p->oth);
++			continue;
++		}
++
++		struct xrt_pose pose;
++		memcpy(&pose.orientation, buf + PICO_OFF_QUAT, sizeof(pose.orientation));
++		memcpy(&pose.position, buf + PICO_OFF_POS, sizeof(pose.position));
++
++		const int64_t now_ns = os_monotonic_get_ns();
++		const bool changed = memcmp(buf + PICO_OFF_QUAT, previous, sizeof(previous)) != 0;
++		memcpy(previous, buf + PICO_OFF_QUAT, sizeof(previous));
++
++		const int64_t device_ns = (int64_t)pico_read_u64_be(buf + PICO_OFF_TIME);
++		const int64_t t = pico_clock_map(&clock, device_ns, now_ns);
++
++		struct xrt_space_relation rel = XRT_SPACE_RELATION_ZERO;
++		rel.pose = pose;
++		rel.relation_flags = XRT_SPACE_RELATION_ORIENTATION_VALID_BIT | XRT_SPACE_RELATION_POSITION_VALID_BIT |
++		                     XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT |
++		                     XRT_SPACE_RELATION_POSITION_TRACKED_BIT |
++		                     XRT_SPACE_RELATION_ANGULAR_VELOCITY_VALID_BIT;
++
++		// The gyro is in the head frame; the relation wants the world frame.
++		const struct xrt_vec3 gyro = {
++		    pico_read_i16_be(buf + PICO_OFF_GYRO + 0) * PICO_GYRO_SCALE,
++		    pico_read_i16_be(buf + PICO_OFF_GYRO + 2) * PICO_GYRO_SCALE,
++		    pico_read_i16_be(buf + PICO_OFF_GYRO + 4) * PICO_GYRO_SCALE,
++		};
++		math_quat_rotate_vec3(&pose.orientation, &gyro, &rel.angular_velocity);
++
++		/*
++		 * The report's own velocity (bytes 31..36) is that of the IMU, some
++		 * 6 cm from the tracked point, so it reads high under rotation; a
++		 * short position difference is used instead.
++		 */
++		ring[ring_count % PICO_VEL_RING].t = t;
++		ring[ring_count % PICO_VEL_RING].position = pose.position;
++		ring_count++;
++		if (ring_count > PICO_VEL_BACK) {
++			const uint32_t i = (ring_count - 1 - PICO_VEL_BACK) % PICO_VEL_RING;
++			const float dt = (float)time_ns_to_s(t - ring[i].t);
++			if (dt > 1e-4f && dt < 0.1f) {
++				const struct xrt_vec3 *old = &ring[i].position;
++				rel.linear_velocity.x = (pose.position.x - old->x) / dt;
++				rel.linear_velocity.y = (pose.position.y - old->y) / dt;
++				rel.linear_velocity.z = (pose.position.z - old->z) / dt;
++				rel.relation_flags |= XRT_SPACE_RELATION_LINEAR_VELOCITY_VALID_BIT;
++			}
++		}
++
++		m_relation_history_push(p->history, &rel, t);
++
++		const float ipd = pico_ipd_from_byte(buf[PICO_OFF_IPD]);
++
++		os_thread_helper_lock(&p->oth);
++		p->pose = pose;
++		p->report_count++;
++		if (changed) {
++			p->last_change_ns = now_ns;
++		}
++		// The eye separation follows the slider live; the lens zone needs a restart.
++		if (fabsf(ipd - p->hw_ipd_m) > 1e-6f) {
++			PICO_INFO(p, "Headset IPD %.1f -> %.1f mm", p->hw_ipd_m * 1000.0f, ipd * 1000.0f);
++			p->hw_ipd_m = ipd;
++		}
++	}
++	os_thread_helper_unlock(&p->oth);
++
++	return NULL;
++}
++
++
++/*
++ *
++ * Device functions.
++ *
++ */
++
++static xrt_result_t
++pico_hmd_get_tracked_pose(struct xrt_device *xdev,
++                          enum xrt_input_name name,
++                          int64_t at_timestamp_ns,
++                          struct xrt_space_relation *out_relation)
++{
++	struct pico_hmd *p = pico_hmd(xdev);
++
++	if (name != XRT_INPUT_GENERIC_HEAD_POSE) {
++		U_LOG_XDEV_UNSUPPORTED_INPUT(&p->base, p->log_level, name);
++		return XRT_ERROR_INPUT_UNSUPPORTED;
++	}
++
++	os_thread_helper_lock(&p->oth);
++	const struct xrt_pose pose = p->pose;
++	const int64_t last_change_ns = p->last_change_ns;
++	os_thread_helper_unlock(&p->oth);
++
++	// A frozen stream is a sleeping headset repeating its last pose.
++	const bool live = last_change_ns != 0 && os_monotonic_get_ns() - last_change_ns < PICO_STALE_NS;
++
++	if (live) {
++		int64_t latest_ns = 0;
++		struct xrt_space_relation latest;
++		if (m_relation_history_get_latest(p->history, &latest_ns, &latest)) {
++			const int64_t at = MIN(at_timestamp_ns, latest_ns + PICO_PREDICT_MAX_NS);
++			if (m_relation_history_get(p->history, at, out_relation) != M_RELATION_HISTORY_RESULT_INVALID) {
++				return XRT_SUCCESS;
++			}
++		}
++	}
++
++	U_ZERO(out_relation);
++	out_relation->pose = pose;
++	if (live) {
++		out_relation->relation_flags =
++		    XRT_SPACE_RELATION_ORIENTATION_VALID_BIT | XRT_SPACE_RELATION_POSITION_VALID_BIT |
++		    XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT | XRT_SPACE_RELATION_POSITION_TRACKED_BIT;
++	}
++
++	return XRT_SUCCESS;
++}
++
++//! Eye separation from the headset's IPD slider rather than the app's default.
++static xrt_result_t
++pico_hmd_get_view_poses(struct xrt_device *xdev,
++                        const struct xrt_vec3 *default_eye_relation,
++                        int64_t at_timestamp_ns,
++                        enum xrt_view_type view_type,
++                        uint32_t view_count,
++                        struct xrt_space_relation *out_head_relation,
++                        struct xrt_fov *out_fovs,
++                        struct xrt_pose *out_poses)
++{
++	struct pico_hmd *p = pico_hmd(xdev);
++
++	os_thread_helper_lock(&p->oth);
++	const float ipd_m = p->hw_ipd_m;
++	os_thread_helper_unlock(&p->oth);
++
++	const struct xrt_vec3 eye_relation = {ipd_m > 0.0f ? ipd_m : PICO_IPD_DEFAULT_M, 0.0f, 0.0f};
++	return u_device_get_view_poses(xdev, &eye_relation, at_timestamp_ns, view_type, view_count, out_head_relation,
++	                               out_fovs, out_poses);
++}
++
++static void
++pico_hmd_destroy(struct xrt_device *xdev)
++{
++	struct pico_hmd *p = pico_hmd(xdev);
++
++	// Stop the thread before tearing down what it uses.
++	os_thread_helper_destroy(&p->oth);
++
++	m_relation_history_destroy(&p->history);
++
++	if (p->hid != NULL) {
++		h_hid_destroy(p->hid);
++		p->hid = NULL;
++	}
++
++	u_var_remove_root(p);
++	u_device_free(&p->base);
++}
++
++
++/*
++ *
++ * 'Exported' functions.
++ *
++ */
++
++struct xrt_device *
++pico_hmd_create(struct h_hid_device *hid, const char *serial)
++{
++	enum u_device_alloc_flags flags = U_DEVICE_ALLOC_HMD | U_DEVICE_ALLOC_TRACKING_NONE;
++	struct pico_hmd *p = U_DEVICE_ALLOCATE(struct pico_hmd, flags, 1, 0);
++	if (p == NULL) {
++		h_hid_destroy(hid);
++		return NULL;
++	}
++
++	p->hid = hid;
++	p->log_level = debug_get_log_option_pico_log();
++	p->pose = (struct xrt_pose)XRT_POSE_IDENTITY;
++
++	// First, so that every error path can call destroy.
++	int ret = os_thread_helper_init(&p->oth);
++	if (ret != 0) {
++		PICO_ERROR(p, "Failed to init thread helper: %i", ret);
++		h_hid_destroy(hid);
++		u_device_free(&p->base);
++		return NULL;
++	}
++
++	u_device_populate_function_pointers(&p->base, pico_hmd_get_tracked_pose, pico_hmd_destroy);
++	p->base.get_view_poses = pico_hmd_get_view_poses;
++
++	p->base.name = XRT_DEVICE_GENERIC_HMD;
++	p->base.device_type = XRT_DEVICE_TYPE_HMD;
++	p->base.inputs[0].name = XRT_INPUT_GENERIC_HEAD_POSE;
++	p->base.supported.orientation_tracking = true;
++	p->base.supported.position_tracking = true;
++	p->base.tracking_origin->type = XRT_TRACKING_TYPE_OTHER;
++	snprintf(p->base.tracking_origin->name, XRT_TRACKING_NAME_LEN, "Pico Neo 3 Link inside-out tracking");
++
++	snprintf(p->base.str, XRT_DEVICE_NAME_LEN, "Pico Neo 3 Link");
++	snprintf(p->base.serial, XRT_DEVICE_NAME_LEN, "%s",
++	         serial != NULL && serial[0] != '\0' ? serial : "Pico Neo 3 Link");
++
++	m_relation_history_create(&p->history);
++
++	for (size_t i = 0; i < ARRAY_SIZE(pico_wake_reports); i++) {
++		ret = h_hid_write(p->hid, pico_wake_reports[i], PICO_REPORT_SIZE);
++		if (ret != PICO_REPORT_SIZE) {
++			PICO_ERROR(p, "Failed to write wake report %zu: %i", i, ret);
++			pico_hmd_destroy(&p->base);
++			return NULL;
++		}
++	}
++
++	pico_read_calibration(p);
++	pico_setup_optics(p, p->hw_ipd_m > 0.0f ? p->hw_ipd_m : PICO_IPD_DEFAULT_M);
++	pico_setup_views(p);
++
++	p->base.compute_distortion = pico_hmd_compute_distortion;
++	u_distortion_mesh_fill_in_compute(&p->base);
++
++	ret = os_thread_helper_start(&p->oth, pico_read_thread, p);
++	if (ret != 0) {
++		PICO_ERROR(p, "Failed to start the read thread: %i", ret);
++		pico_hmd_destroy(&p->base);
++		return NULL;
++	}
++
++	u_var_add_root(p, "Pico Neo 3 Link", true);
++	u_var_add_pose(p, &p->pose, "pose");
++	u_var_add_ro_u64(p, &p->report_count, "reports");
++	u_var_add_log_level(p, &p->log_level, "log_level");
++
++	PICO_INFO(p, "Opened Pico Neo 3 Link");
++
++	return &p->base;
++}
+diff --git a/src/xrt/drivers/pico/pico_interface.h b/src/xrt/drivers/pico/pico_interface.h
+new file mode 100644
+index 00000000..885452be
+--- /dev/null
++++ b/src/xrt/drivers/pico/pico_interface.h
+@@ -0,0 +1,57 @@
++// Copyright 2026, Kios Antares.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  Interface to the Pico Neo 3 Link driver.
++ * @author Kios Antares <23299592+KiosAntares@users.noreply.github.com>
++ * @ingroup drv_pico
++ */
++
++#pragma once
++
++#include "xrt/xrt_device.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/*!
++ * @defgroup drv_pico Pico Neo 3 Link driver
++ * @ingroup drv
++ *
++ * @brief Driver for the Pico Neo 3 Link in DisplayPort ("Link") mode.
++ *
++ * The image goes over plain DisplayPort; the headset needs an EDID override (or
++ * a kernel quirk) that marks it non-desktop so it can be leased. Head poses come
++ * from the headset's own inside-out tracking over a vendor HID pipe on the USB
++ * device that shares the Link cable. HMD only for now.
++ */
++
++//! USB vendor ID of the Link cable's USB device.
++#define PICO_VID 0x2d40
++//! USB product ID of the Link cable's USB device.
++#define PICO_PID 0x0016
++//! The HID interface; interfaces 0..2 are audio.
++#define PICO_HID_IFACE 3
++
++struct h_hid_device;
++
++/*!
++ * Create the Pico Neo 3 Link HMD.
++ *
++ * Starts the pose stream and reads the per-unit lens calibration, which takes
++ * about a second.
++ *
++ * @param hid    The opened HID interface; owned by the device from here on,
++ *               also when creation fails.
++ * @param serial USB serial number string, may be NULL or empty.
++ *
++ * @return The device, or NULL on failure.
++ * @ingroup drv_pico
++ */
++struct xrt_device *
++pico_hmd_create(struct h_hid_device *hid, const char *serial);
++
++#ifdef __cplusplus
++}
++#endif
+-- 
+2.56.1
+
