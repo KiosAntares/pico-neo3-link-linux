@@ -31,8 +31,19 @@ patched EDID and `boot.kernelParams = [ "drm.edid_firmware=DP-3:edid/pico-hmd.bi
 connector name (`DP-3` on the tested machine).
 
 Other distros: copy `edid/pico-hmd-90-72.bin` (already patched, 384 bytes) to
-`/lib/firmware/edid/pico-hmd.bin`, add `drm.edid_firmware=<connector>:edid/pico-hmd.bin` to the
-kernel command line, include the file in the initramfs if the GPU driver loads there, reboot.
+`/usr/lib/firmware/edid/pico-hmd.bin` and add `drm.edid_firmware=<connector>:edid/pico-hmd.bin` to
+the kernel command line. `tools/pico-vr.sh check` names the connector (it finds the headset by its
+EDID, e.g. `DisplayPort connected: DP-3`). If the initramfs loads the GPU driver (early KMS), the
+file must be in it too; then reboot:
+
+- mkinitcpio (Arch): `FILES=(/usr/lib/firmware/edid/pico-hmd.bin)` in `/etc/mkinitcpio.conf`, then
+  `mkinitcpio -P`;
+- dracut (Fedora, openSUSE): `install_items+=" /usr/lib/firmware/edid/pico-hmd.bin "` in
+  `/etc/dracut.conf.d/pico-edid.conf`, then `dracut --regenerate-all -f`;
+- initramfs-tools (Debian, Ubuntu): a hook in `/etc/initramfs-tools/hooks/` that runs
+  `copy_file firmware /usr/lib/firmware/edid/pico-hmd.bin`, then `update-initramfs -u`.
+
+Only the NixOS route has been tested; the others follow each tool's documentation.
 
 Check: `drm_info | grep -A8 'Model: Pico' | grep non-desktop` shows `= 1` (the property is not in
 sysfs; on NixOS the module also installs `check-pico-edid`), and the compositor no longer shows the
@@ -55,20 +66,30 @@ accessible, add a udev rule:
 SUBSYSTEM=="hidraw", ATTRS{idVendor}=="2d40", ATTRS{idProduct}=="0016", TAG+="uaccess"
 ```
 
-(Untested as such: the development machine has a blanket hidraw rule.)
+Then `sudo udevadm control --reload && sudo udevadm trigger` (or replug the headset). Untested as
+such: the development machine has a blanket hidraw rule.
 
 ## 3. Build Monado with the driver
 
 `tools/pico-vr.sh build` (Nix-based): clones Monado `main` (blobless) into
 `~/.cache/pico-monado/monado-main`, applies the driver as git commits on branch `pico-neo3` at the
-commit in `monado/patches/BASE`, and builds in a dev shell. On another distro do the same by hand:
+commit in `monado/patches/BASE`, and builds in a dev shell.
+
+On another distro, install Monado's build dependencies (listed under "Getting Started" in its
+README) **plus the Wayland, wayland-protocols and libdrm development packages**, which Monado calls
+optional but needs to lease the headset from a Wayland compositor. Then build by hand in the same
+place, so that `check`, `serve` and `xr-launch.sh` find the build (or build elsewhere and set
+`PICO_MONADO_BUILD` to the build directory):
 
 ```
-git clone https://gitlab.freedesktop.org/monado/monado.git && cd monado
+git clone https://gitlab.freedesktop.org/monado/monado.git ~/.cache/pico-monado/monado-main
+cd ~/.cache/pico-monado/monado-main
 git checkout -b pico-neo3 $(cat /path/to/repo/monado/patches/BASE)
-git am /path/to/repo/monado/patches/*.patch
+git am /path/to/repo/monado/patches/*.patch     # needs git user.name and user.email set
 cmake -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo && cmake --build build -j
 ```
+
+The configure summary must show `DRIVER_PICO: ON` and, on Wayland, `WAYLAND_DIRECT: ON`.
 
 The older driver for Monado 25.1.0 is still there: `PICO_MONADO=legacy tools/pico-vr.sh build`
 (fetches `nixpkgs#monado.src` and grafts `monado/pico/` in with `monado/apply-to-monado.py`), and
