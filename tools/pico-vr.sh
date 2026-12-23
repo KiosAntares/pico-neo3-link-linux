@@ -102,7 +102,13 @@ find_connector() {
 
 find_hello_xr() {
 	command -v hello_xr 2>/dev/null && return 0
+	# From the nixpkgs the build's dev shell uses: an older hello_xr brings an
+	# older glibc, and the runtime library then fails to load (GLIBC_2.xx not found).
 	local p
+	if command -v nix >/dev/null; then
+		p=$(nix build --no-link --print-out-paths nixpkgs#openxr-loader 2>/dev/null)
+		[ -n "$p" ] && [ -x "$p/bin/hello_xr" ] && { echo "$p/bin/hello_xr"; return 0; }
+	fi
 	for p in /nix/store/*openxr-loader*/bin/hello_xr; do
 		[ -x "$p" ] && { echo "$p"; return 0; }
 	done

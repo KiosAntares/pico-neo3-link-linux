@@ -1,0 +1,1626 @@
+From 64642c8d519da6997cb8a1c8f68a84d4375c049e Mon Sep 17 00:00:00 2001
+From: Kios Antares <23299592+KiosAntares@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 14:59:34 +0100
+Subject: [PATCH 4/4] d/pico: Add Pico Neo 3 controllers
+
+The controllers' poses, buttons and vibration go over the headset's HID
+pipe, so the pipe and its reader move into a reference-counted system
+object that the HMD and both controllers share, together with the
+device-clock mapping and the tracking origin. The builder now opens all
+three devices.
+
+The controller reports carry the pose and, in six bytes, the buttons,
+trigger, grip and thumbstick. The face buttons have no touch sensors, so
+their touch inputs follow the clicks. The raw pose is aim-like; grip and
+aim are offsets from it taken from the controller's render model.
+Velocities come from pose differences, since the reported angular
+velocity trails the pose. Vibration is a single report with duration,
+frequency (ignored by the motor) and amplitude.
+
+Only the two reports that request the pose streams are sent at start;
+the third one sent so far was a vibration pulse for the right controller.
+---
+ src/xrt/drivers/CMakeLists.txt               |   9 +-
+ src/xrt/drivers/pico/pico_controller.c       | 488 +++++++++++++++++++
+ src/xrt/drivers/pico/pico_hmd.c              | 306 +++---------
+ src/xrt/drivers/pico/pico_interface.h        |  30 +-
+ src/xrt/drivers/pico/pico_internal.h         | 206 ++++++++
+ src/xrt/drivers/pico/pico_system.c           | 332 +++++++++++++
+ src/xrt/targets/common/target_builder_pico.c |  10 +-
+ 7 files changed, 1137 insertions(+), 244 deletions(-)
+ create mode 100644 src/xrt/drivers/pico/pico_controller.c
+ create mode 100644 src/xrt/drivers/pico/pico_internal.h
+ create mode 100644 src/xrt/drivers/pico/pico_system.c
+
+diff --git a/src/xrt/drivers/CMakeLists.txt b/src/xrt/drivers/CMakeLists.txt
+index d7123c97..e7c3928a 100644
+--- a/src/xrt/drivers/CMakeLists.txt
++++ b/src/xrt/drivers/CMakeLists.txt
+@@ -199,7 +199,14 @@ if(XRT_BUILD_DRIVER_OPENGLOVES)
+ endif()
+ 
+ if(XRT_BUILD_DRIVER_PICO)
+-	add_library(drv_pico STATIC pico/pico_hmd.c pico/pico_interface.h)
++	add_library(
++		drv_pico STATIC
++		pico/pico_controller.c
++		pico/pico_hmd.c
++		pico/pico_interface.h
++		pico/pico_internal.h
++		pico/pico_system.c
++		)
+ 	target_link_libraries(
+ 		drv_pico
+ 		PRIVATE
+diff --git a/src/xrt/drivers/pico/pico_controller.c b/src/xrt/drivers/pico/pico_controller.c
+new file mode 100644
+index 00000000..431648e7
+--- /dev/null
++++ b/src/xrt/drivers/pico/pico_controller.c
+@@ -0,0 +1,488 @@
++// Copyright 2026, Kios Antares.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  Pico Neo 3 Link controllers: poses, buttons and vibration over the headset's HID pipe.
++ * @author Kios Antares <23299592+KiosAntares@users.noreply.github.com>
++ * @ingroup drv_pico
++ */
++
++#include "xrt/xrt_device.h"
++
++#include "hid/h_hid.h"
++
++#include "os/os_threading.h"
++#include "os/os_time.h"
++
++#include "math/m_api.h"
++#include "math/m_relation_history.h"
++#include "math/m_space.h"
++
++#include "util/u_debug.h"
++#include "util/u_device.h"
++#include "util/u_logging.h"
++#include "util/u_time.h"
++#include "util/u_var.h"
++
++#include "pico_internal.h"
++
++#include <assert.h>
++#include <stdio.h>
++#include <string.h>
++
++
++/*
++ *
++ * Defines.
++ *
++ */
++
++DEBUG_GET_ONCE_LOG_OPTION(pico_controller_log, "PICO_LOG", U_LOGGING_INFO)
++
++#define PICO_CTRL_DEBUG(c, ...) U_LOG_XDEV_IFL_D(&c->base, c->log_level, __VA_ARGS__)
++#define PICO_CTRL_INFO(c, ...) U_LOG_XDEV_IFL_I(&c->base, c->log_level, __VA_ARGS__)
++
++/*
++ * Controller reports have the pose report's layout plus the input state in
++ * bytes 49..54. Unlike the HMD's, the angular velocity at PICO_OFF_GYRO is in
++ * the world frame and some 16 ms behind the pose, so velocities come from pose
++ * differences instead.
++ */
++#define PICO_OFF_INPUT 49
++#define PICO_INPUT_BYTES 6
++
++// Byte 49.
++#define PICO_IN0_GRIP_CLICK 0x01
++#define PICO_IN0_SYSTEM 0x10
++#define PICO_IN0_MENU 0x20
++// Byte 50. The face buttons have no touch sensors; bits 1 and 3 (touch in
++// Pico's own map) have never been seen set.
++#define PICO_IN1_AX_CLICK 0x01
++#define PICO_IN1_AX_TOUCH 0x02
++#define PICO_IN1_BY_CLICK 0x04
++#define PICO_IN1_BY_TOUCH 0x08
++#define PICO_IN1_STICK_CLICK 0x10
++#define PICO_IN1_TRIGGER_NONZERO 0x40
++// Bytes 51 and 52: stick y (+ forward) and x (+ right), 0x80 centre.
++// Bytes 53 and 54: trigger and grip, 0..255.
++#define PICO_STICK_CENTRE 0x80
++
++/*
++ * Vibration: "AA 01", three bytes that are leftovers of the model string
++ * "neo3" in Pico's driver (a pulse with them zeroed felt different, so they
++ * are sent as is), then float32 duration (s), frequency and amplitude, and the
++ * controller index. The motor ignores the frequency; a new command replaces
++ * the running one, so amplitude 0 stops it.
++ */
++#define PICO_HAPTIC_MIN_S 0.03f
++#define PICO_HAPTIC_MAX_S 10.0f
++
++/*
++ * Games send stops far more often than pulses (Beat Saber: ~204 000 of
++ * ~249 000 requests in a session), so a stop is only written while a pulse may
++ * still be running: until its duration has passed plus this margin, which
++ * covers the USB latency and a possible firmware minimum (Pico's driver never
++ * asks for less than 0.1 s).
++ */
++#define PICO_HAPTIC_MARGIN_NS (100 * U_TIME_1MS_IN_NS)
++
++/*
++ * Grip and aim relative to the tracked pose, which is already aim-like (-Z
++ * along the pointing direction, +Y up): the "handgrip" and "tip" components of
++ * Pico's controller render model, the same for both hands.
++ */
++#define PICO_GRIP_OFFSET_Y 0.003f
++#define PICO_GRIP_OFFSET_Z 0.097f
++#define PICO_GRIP_PITCH_DEG 5.037f
++#define PICO_AIM_OFFSET_Y (-0.010f)
++#define PICO_AIM_OFFSET_Z (-0.007f)
++#define PICO_AIM_PITCH_DEG (-1.282f)
++
++enum pico_controller_input
++{
++	PICO_IN_GRIP_POSE,
++	PICO_IN_AIM_POSE,
++	PICO_IN_AX_CLICK,
++	PICO_IN_AX_TOUCH,
++	PICO_IN_BY_CLICK,
++	PICO_IN_BY_TOUCH,
++	PICO_IN_MENU_CLICK,
++	PICO_IN_SYSTEM_CLICK,
++	PICO_IN_TRIGGER_CLICK,
++	PICO_IN_TRIGGER_VALUE,
++	PICO_IN_TRIGGER_TOUCH,
++	PICO_IN_THUMBSTICK_CLICK,
++	PICO_IN_THUMBSTICK_TOUCH,
++	PICO_IN_THUMBSTICK,
++	PICO_IN_SQUEEZE_CLICK,
++	PICO_IN_SQUEEZE_VALUE,
++
++	PICO_IN_COUNT
++};
++
++
++/*
++ *
++ * Structs.
++ *
++ */
++
++/*!
++ * One Pico Neo 3 controller.
++ *
++ * @implements xrt_device
++ */
++struct pico_controller
++{
++	struct xrt_device base;
++
++	//! The HID pipe and its reader; this device holds a reference.
++	struct pico_system *sys;
++
++	//! 0 left (reports 0x22, vibration index 0), 1 right (0x42, index 1).
++	uint32_t index;
++
++	//! Newest pose, guarded by the system's lock (sys->oth).
++	struct xrt_pose pose;
++	//! Host time the pose last changed, 0 for never; guarded by the system's lock.
++	int64_t last_change_ns;
++	//! Newest input bytes 49..54 and their mapped time; guarded by the system's lock.
++	uint8_t input[PICO_INPUT_BYTES];
++	int64_t input_ns;
++	//! Reports seen, for the debug UI.
++	uint64_t report_count;
++
++	//! Reader state: the previous report's pose bytes and recent distinct samples.
++	uint8_t previous[PICO_POSE_BYTES];
++	struct pico_velocity velocity;
++
++	//! Timestamped poses with velocities, for interpolation and prediction.
++	struct m_relation_history *history;
++
++	struct xrt_pose grip_offset;
++	struct xrt_pose aim_offset;
++
++	//! Until when the motor may be running, 0 once stopped; guarded by sys->write_lock.
++	int64_t haptic_busy_until_ns;
++
++	enum u_logging_level log_level;
++};
++
++static inline struct pico_controller *
++pico_controller(struct xrt_device *xdev)
++{
++	return (struct pico_controller *)xdev;
++}
++
++//! Pico's scaling: (b - 128) / 128, values above the centre get +1 so 0xFF is +1.0.
++static inline float
++pico_stick_axis(uint8_t b)
++{
++	return ((float)b - 128.0f + (b > PICO_STICK_CENTRE ? 1.0f : 0.0f)) / 128.0f;
++}
++
++static struct xrt_pose
++pico_offset_pose(float y, float z, float pitch_deg)
++{
++	struct xrt_pose pose = XRT_POSE_IDENTITY;
++	const struct xrt_vec3 x_axis = {1.0f, 0.0f, 0.0f};
++	math_quat_from_angle_vector(DEG_TO_RAD(pitch_deg), &x_axis, &pose.orientation);
++	pose.position.y = y;
++	pose.position.z = z;
++	return pose;
++}
++
++
++/*
++ *
++ * Reader.
++ *
++ */
++
++void
++pico_controller_handle_report(struct pico_controller *c, const uint8_t *buf, int64_t t, int64_t now_ns)
++{
++	memcpy(c->input, buf + PICO_OFF_INPUT, sizeof(c->input));
++	c->input_ns = t;
++	c->report_count++;
++
++	// About one report in five repeats the previous pose byte for byte while
++	// the controller is held, and an asleep controller repeats it forever.
++	if (memcmp(buf + PICO_OFF_QUAT, c->previous, sizeof(c->previous)) == 0) {
++		return;
++	}
++	memcpy(c->previous, buf + PICO_OFF_QUAT, sizeof(c->previous));
++
++	struct xrt_pose pose;
++	memcpy(&pose.orientation, buf + PICO_OFF_QUAT, sizeof(pose.orientation));
++	memcpy(&pose.position, buf + PICO_OFF_POS, sizeof(pose.position));
++
++	struct xrt_space_relation rel;
++	pico_velocity_push(&c->velocity, t, &pose, NULL, &rel);
++	m_relation_history_push(c->history, &rel, t);
++
++	c->pose = pose;
++	c->last_change_ns = now_ns;
++}
++
++
++/*
++ *
++ * Device functions.
++ *
++ */
++
++static void
++pico_set_bool(struct xrt_input *in, int64_t t, bool v)
++{
++	in->timestamp = t;
++	in->value.boolean = v;
++}
++
++static void
++pico_set_vec1(struct xrt_input *in, int64_t t, float v)
++{
++	in->timestamp = t;
++	in->value.vec1.x = v;
++}
++
++static xrt_result_t
++pico_controller_update_inputs(struct xrt_device *xdev)
++{
++	struct pico_controller *c = pico_controller(xdev);
++	struct xrt_input *in = c->base.inputs;
++
++	uint8_t b[PICO_INPUT_BYTES];
++	os_thread_helper_lock(&c->sys->oth);
++	memcpy(b, c->input, sizeof(b));
++	const int64_t t = c->input_ns;
++	os_thread_helper_unlock(&c->sys->oth);
++
++	const bool ax = (b[1] & PICO_IN1_AX_CLICK) != 0;
++	const bool by = (b[1] & PICO_IN1_BY_CLICK) != 0;
++	const bool stick_click = (b[1] & PICO_IN1_STICK_CLICK) != 0;
++	const uint8_t sy = b[2], sx = b[3], trigger = b[4], grip = b[5];
++
++	pico_set_bool(&in[PICO_IN_AX_CLICK], t, ax);
++	pico_set_bool(&in[PICO_IN_AX_TOUCH], t, ax || (b[1] & PICO_IN1_AX_TOUCH) != 0);
++	pico_set_bool(&in[PICO_IN_BY_CLICK], t, by);
++	pico_set_bool(&in[PICO_IN_BY_TOUCH], t, by || (b[1] & PICO_IN1_BY_TOUCH) != 0);
++	pico_set_bool(&in[PICO_IN_MENU_CLICK], t, (b[0] & PICO_IN0_MENU) != 0);
++	pico_set_bool(&in[PICO_IN_SYSTEM_CLICK], t, (b[0] & PICO_IN0_SYSTEM) != 0);
++
++	pico_set_bool(&in[PICO_IN_TRIGGER_CLICK], t, trigger == 0xFF);
++	pico_set_vec1(&in[PICO_IN_TRIGGER_VALUE], t, trigger / 255.0f);
++	pico_set_bool(&in[PICO_IN_TRIGGER_TOUCH], t, (b[1] & PICO_IN1_TRIGGER_NONZERO) != 0 || trigger != 0);
++
++	pico_set_bool(&in[PICO_IN_THUMBSTICK_CLICK], t, stick_click);
++	pico_set_bool(&in[PICO_IN_THUMBSTICK_TOUCH], t,
++	              stick_click || sx != PICO_STICK_CENTRE || sy != PICO_STICK_CENTRE);
++	in[PICO_IN_THUMBSTICK].timestamp = t;
++	in[PICO_IN_THUMBSTICK].value.vec2.x = pico_stick_axis(sx);
++	in[PICO_IN_THUMBSTICK].value.vec2.y = pico_stick_axis(sy);
++
++	pico_set_bool(&in[PICO_IN_SQUEEZE_CLICK], t, (b[0] & PICO_IN0_GRIP_CLICK) != 0);
++	pico_set_vec1(&in[PICO_IN_SQUEEZE_VALUE], t, grip / 255.0f);
++
++	return XRT_SUCCESS;
++}
++
++static xrt_result_t
++pico_controller_get_tracked_pose(struct xrt_device *xdev,
++                                 enum xrt_input_name name,
++                                 int64_t at_timestamp_ns,
++                                 struct xrt_space_relation *out_relation)
++{
++	struct pico_controller *c = pico_controller(xdev);
++
++	const struct xrt_pose *offset;
++	if (name == XRT_INPUT_PICO_NEO3_GRIP_POSE) {
++		offset = &c->grip_offset;
++	} else if (name == XRT_INPUT_PICO_NEO3_AIM_POSE) {
++		offset = &c->aim_offset;
++	} else {
++		U_LOG_XDEV_UNSUPPORTED_INPUT(&c->base, c->log_level, name);
++		return XRT_ERROR_INPUT_UNSUPPORTED;
++	}
++
++	os_thread_helper_lock(&c->sys->oth);
++	const struct xrt_pose pose = c->pose;
++	const int64_t last_change_ns = c->last_change_ns;
++	os_thread_helper_unlock(&c->sys->oth);
++
++	// Asleep (put down for a while), switched off or never seen.
++	const bool live = last_change_ns != 0 && os_monotonic_get_ns() - last_change_ns < PICO_STALE_NS;
++
++	struct xrt_space_relation rel = XRT_SPACE_RELATION_ZERO;
++	bool have = false;
++	if (live) {
++		int64_t latest_ns = 0;
++		struct xrt_space_relation latest;
++		if (m_relation_history_get_latest(c->history, &latest_ns, &latest)) {
++			const int64_t at = MIN(at_timestamp_ns, latest_ns + PICO_PREDICT_MAX_NS);
++			have = m_relation_history_get(c->history, at, &rel) != M_RELATION_HISTORY_RESULT_INVALID;
++		}
++	}
++	if (!have) {
++		rel = (struct xrt_space_relation)XRT_SPACE_RELATION_ZERO;
++		rel.pose = pose;
++		if (live) {
++			rel.relation_flags =
++			    XRT_SPACE_RELATION_ORIENTATION_VALID_BIT | XRT_SPACE_RELATION_POSITION_VALID_BIT |
++			    XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT | XRT_SPACE_RELATION_POSITION_TRACKED_BIT;
++		}
++	}
++
++	struct xrt_relation_chain xrc = {0};
++	m_relation_chain_push_pose(&xrc, offset);
++	m_relation_chain_push_relation(&xrc, &rel);
++	m_relation_chain_resolve(&xrc, out_relation);
++
++	return XRT_SUCCESS;
++}
++
++static xrt_result_t
++pico_controller_set_output(struct xrt_device *xdev, enum xrt_output_name name, const struct xrt_output_value *value)
++{
++	struct pico_controller *c = pico_controller(xdev);
++
++	if (name != XRT_OUTPUT_NAME_PICO_NEO3_HAPTIC || value->type != XRT_OUTPUT_VALUE_TYPE_VIBRATION) {
++		U_LOG_XDEV_UNSUPPORTED_OUTPUT(&c->base, c->log_level, name);
++		return XRT_ERROR_OUTPUT_UNSUPPORTED;
++	}
++
++	const struct xrt_output_value_vibration *v = &value->vibration;
++
++	// XRT_MIN_HAPTIC_DURATION is -1, a stop comes as all zeros.
++	float duration = v->duration_ns > 0 ? (float)time_ns_to_s(v->duration_ns) : PICO_HAPTIC_MIN_S;
++	duration = CLAMP(duration, PICO_HAPTIC_MIN_S, PICO_HAPTIC_MAX_S);
++	const float frequency = MAX(v->frequency, 1.0f); // As Pico's driver; the motor ignores it.
++	const float amplitude = CLAMP(v->amplitude, 0.0f, 1.0f);
++
++	uint8_t report[PICO_REPORT_SIZE] = {PICO_REPORT_ID, 0x01, 0x65, 0x6F, 0x33};
++	memcpy(report + 5, &duration, sizeof(float));
++	memcpy(report + 9, &frequency, sizeof(float));
++	memcpy(report + 13, &amplitude, sizeof(float));
++	report[17] = (uint8_t)c->index;
++
++	os_mutex_lock(&c->sys->write_lock);
++
++	const int64_t now_ns = os_monotonic_get_ns();
++	if (amplitude == 0.0f && now_ns >= c->haptic_busy_until_ns) {
++		// The motor is already idle.
++		os_mutex_unlock(&c->sys->write_lock);
++		return XRT_SUCCESS;
++	}
++
++	PICO_CTRL_DEBUG(c, "Vibration: %.3f s, amplitude %.2f", duration, amplitude);
++
++	const bool ok = h_hid_write(c->sys->hid, report, PICO_REPORT_SIZE) == PICO_REPORT_SIZE;
++	if (ok) {
++		c->haptic_busy_until_ns =
++		    amplitude > 0.0f ? now_ns + time_s_to_ns(duration) + PICO_HAPTIC_MARGIN_NS : 0;
++	}
++
++	os_mutex_unlock(&c->sys->write_lock);
++
++	return ok ? XRT_SUCCESS : XRT_ERROR_OUTPUT_REQUEST_FAILURE;
++}
++
++static void
++pico_controller_destroy(struct xrt_device *xdev)
++{
++	struct pico_controller *c = pico_controller(xdev);
++
++	// After this the reader no longer calls into this device.
++	if (c->sys != NULL) {
++		os_thread_helper_lock(&c->sys->oth);
++		if (c->sys->controllers[c->index] == c) {
++			c->sys->controllers[c->index] = NULL;
++		}
++		os_thread_helper_unlock(&c->sys->oth);
++	}
++
++	m_relation_history_destroy(&c->history);
++
++	pico_system_reference(&c->sys, NULL);
++
++	u_var_remove_root(c);
++	u_device_free(&c->base);
++}
++
++
++/*
++ *
++ * 'Exported' functions.
++ *
++ */
++
++struct xrt_device *
++pico_controller_create(struct pico_system *sys, uint32_t index)
++{
++	assert(index < 2);
++	const bool left = index == 0;
++
++	struct pico_controller *c =
++	    U_DEVICE_ALLOCATE(struct pico_controller, U_DEVICE_ALLOC_NO_FLAGS, PICO_IN_COUNT, 1);
++	if (c == NULL) {
++		return NULL;
++	}
++
++	c->index = index;
++	c->log_level = debug_get_log_option_pico_controller_log();
++	c->pose = (struct xrt_pose)XRT_POSE_IDENTITY;
++	memcpy(c->input + 2, (uint8_t[]){PICO_STICK_CENTRE, PICO_STICK_CENTRE}, 2);
++	c->grip_offset = pico_offset_pose(PICO_GRIP_OFFSET_Y, PICO_GRIP_OFFSET_Z, PICO_GRIP_PITCH_DEG);
++	c->aim_offset = pico_offset_pose(PICO_AIM_OFFSET_Y, PICO_AIM_OFFSET_Z, PICO_AIM_PITCH_DEG);
++	m_relation_history_create(&c->history);
++	pico_system_reference(&c->sys, sys);
++
++	u_device_populate_function_pointers(&c->base, pico_controller_get_tracked_pose, pico_controller_destroy);
++	c->base.update_inputs = pico_controller_update_inputs;
++	c->base.set_output = pico_controller_set_output;
++
++	c->base.name = XRT_DEVICE_PICO_NEO3_CONTROLLER;
++	c->base.device_type = left ? XRT_DEVICE_TYPE_LEFT_HAND_CONTROLLER : XRT_DEVICE_TYPE_RIGHT_HAND_CONTROLLER;
++	c->base.supported.orientation_tracking = true;
++	c->base.supported.position_tracking = true;
++	c->base.tracking_origin = &sys->origin;
++
++	snprintf(c->base.str, XRT_DEVICE_NAME_LEN, "Pico Neo 3 %s Controller", left ? "Left" : "Right");
++	snprintf(c->base.serial, XRT_DEVICE_NAME_LEN, "Pico Neo 3 %s Controller", left ? "Left" : "Right");
++
++	struct xrt_input *in = c->base.inputs;
++	in[PICO_IN_GRIP_POSE].name = XRT_INPUT_PICO_NEO3_GRIP_POSE;
++	in[PICO_IN_AIM_POSE].name = XRT_INPUT_PICO_NEO3_AIM_POSE;
++	in[PICO_IN_AX_CLICK].name = left ? XRT_INPUT_PICO_NEO3_X_CLICK : XRT_INPUT_PICO_NEO3_A_CLICK;
++	in[PICO_IN_AX_TOUCH].name = left ? XRT_INPUT_PICO_NEO3_X_TOUCH : XRT_INPUT_PICO_NEO3_A_TOUCH;
++	in[PICO_IN_BY_CLICK].name = left ? XRT_INPUT_PICO_NEO3_Y_CLICK : XRT_INPUT_PICO_NEO3_B_CLICK;
++	in[PICO_IN_BY_TOUCH].name = left ? XRT_INPUT_PICO_NEO3_Y_TOUCH : XRT_INPUT_PICO_NEO3_B_TOUCH;
++	in[PICO_IN_MENU_CLICK].name = XRT_INPUT_PICO_NEO3_MENU_CLICK;
++	in[PICO_IN_SYSTEM_CLICK].name = XRT_INPUT_PICO_NEO3_SYSTEM_CLICK;
++	in[PICO_IN_TRIGGER_CLICK].name = XRT_INPUT_PICO_NEO3_TRIGGER_CLICK;
++	in[PICO_IN_TRIGGER_VALUE].name = XRT_INPUT_PICO_NEO3_TRIGGER_VALUE;
++	in[PICO_IN_TRIGGER_TOUCH].name = XRT_INPUT_PICO_NEO3_TRIGGER_TOUCH;
++	in[PICO_IN_THUMBSTICK_CLICK].name = XRT_INPUT_PICO_NEO3_THUMBSTICK_CLICK;
++	in[PICO_IN_THUMBSTICK_TOUCH].name = XRT_INPUT_PICO_NEO3_THUMBSTICK_TOUCH;
++	in[PICO_IN_THUMBSTICK].name = XRT_INPUT_PICO_NEO3_THUMBSTICK;
++	in[PICO_IN_SQUEEZE_CLICK].name = XRT_INPUT_PICO_NEO3_SQUEEZE_CLICK;
++	in[PICO_IN_SQUEEZE_VALUE].name = XRT_INPUT_PICO_NEO3_SQUEEZE_VALUE;
++	for (size_t i = 0; i < PICO_IN_COUNT; i++) {
++		in[i].active = true;
++	}
++
++	c->base.outputs[0].name = XRT_OUTPUT_NAME_PICO_NEO3_HAPTIC;
++
++	u_var_add_root(c, c->base.str, true);
++	u_var_add_pose(c, &c->pose, "pose");
++	u_var_add_ro_u64(c, &c->report_count, "reports");
++	u_var_add_log_level(c, &c->log_level, "log_level");
++
++	os_thread_helper_lock(&sys->oth);
++	sys->controllers[index] = c;
++	os_thread_helper_unlock(&sys->oth);
++
++	PICO_CTRL_INFO(c, "Created %s", c->base.str);
++
++	return &c->base;
++}
+diff --git a/src/xrt/drivers/pico/pico_hmd.c b/src/xrt/drivers/pico/pico_hmd.c
+index 2502ef97..0f0ca531 100644
+--- a/src/xrt/drivers/pico/pico_hmd.c
++++ b/src/xrt/drivers/pico/pico_hmd.c
+@@ -27,6 +27,7 @@
+ #include "util/u_var.h"
+ 
+ #include "pico_interface.h"
++#include "pico_internal.h"
+ 
+ #include <stdio.h>
+ #include <string.h>
+@@ -47,42 +48,16 @@ DEBUG_GET_ONCE_LOG_OPTION(pico_log, "PICO_LOG", U_LOGGING_INFO)
+ #define PICO_ERROR(p, ...) U_LOG_XDEV_IFL_E(&p->base, p->log_level, __VA_ARGS__)
+ 
+ /*
+- * HID reports, both directions: 64 bytes, report ID 0xAA, no feature reports.
+- * IN reports are typed by byte 2 (byte 1 is a status byte, not an identity):
+- * 0x01 is the HMD pose, 0x22 / 0x42 the controllers, type 3 (byte 2 >> 5) a
+- * ~1 Hz heartbeat with the lens calibration, type 4 the guardian boundary.
++ * HMD pose report (layout in pico_internal.h). The pose is copied as is; the
++ * gyro at PICO_OFF_GYRO is in the head frame.
+  */
+-#define PICO_REPORT_SIZE 64
+-#define PICO_REPORT_ID 0xAA
+-#define PICO_TYPE_HMD 0x01
+-#define PICO_TYPE_HEARTBEAT 3
+-
+-/*
+- * HMD pose report, 200 Hz. The pose is already in OpenXR's convention: an
+- * (x, y, z, w) quaternion and a position in metres, +X right, +Y up, -Z
+- * forward, so it is copied as is.
+- */
+-#define PICO_OFF_QUAT 3  //!< 4 x float32 LE
+-#define PICO_OFF_POS 19  //!< 3 x float32 LE, metres
+-#define PICO_OFF_GYRO 43 //!< 3 x int16 BE, 0.01 rad/s, head frame
+-#define PICO_OFF_TIME 55 //!< uint64 BE, device clock in ns
+-#define PICO_OFF_IPD 63  //!< IPD in metres = (b + 578) / 10000
++#define PICO_OFF_IPD 63 //!< IPD in metres = (b + 578) / 10000
+ 
+ #define PICO_GYRO_SCALE 0.01f
+ 
+ //! Heartbeat: 12 float32 LE of per-eye calibration in mm.
+ #define PICO_HB_OFFSETS 5
+ 
+-//! A sleeping headset repeats its last pose; one that stops changing is untracked.
+-#define PICO_STALE_NS (500 * U_TIME_1MS_IN_NS)
+-
+-//! Never extrapolate further than this past the newest sample.
+-#define PICO_PREDICT_MAX_NS (60 * U_TIME_1MS_IN_NS)
+-
+-//! Linear velocity is the position difference over this many 5 ms samples.
+-#define PICO_VEL_BACK 2
+-#define PICO_VEL_RING 4
+-
+ #define PICO_CALIBRATION_TIMEOUT_NS (2500 * U_TIME_1MS_IN_NS)
+ 
+ //! Used when the headset does not report its IPD at startup: the middle stop.
+@@ -197,18 +172,22 @@ struct pico_hmd
+ {
+ 	struct xrt_device base;
+ 
+-	struct h_hid_device *hid;
+-	struct os_thread_helper oth;
++	//! The HID pipe and its reader; this device holds a reference.
++	struct pico_system *sys;
+ 
+-	//! Newest pose, guarded by oth's mutex.
++	//! Newest pose, guarded by the system's lock (sys->oth).
+ 	struct xrt_pose pose;
+-	//! Host time the pose last changed, 0 for never; guarded by oth's mutex.
++	//! Host time the pose last changed, 0 for never; guarded by the system's lock.
+ 	int64_t last_change_ns;
+-	//! IPD the headset reports, metres, 0 until seen; guarded by oth's mutex.
++	//! IPD the headset reports, metres, 0 until seen; guarded by the system's lock.
+ 	float hw_ipd_m;
+ 	//! Pose reports seen, for the debug UI.
+ 	uint64_t report_count;
+ 
++	//! Reader state: the previous report's pose bytes and recent samples.
++	uint8_t previous[PICO_POSE_BYTES];
++	struct pico_velocity velocity;
++
+ 	//! Timestamped poses with velocities, for interpolation and prediction.
+ 	struct m_relation_history *history;
+ 
+@@ -227,38 +206,12 @@ pico_hmd(struct xrt_device *xdev)
+ 	return (struct pico_hmd *)xdev;
+ }
+ 
+-/*!
+- * The reports that start the pose stream; until then the pipe only carries
+- * the guardian stream and the heartbeat. The third is "eo3" followed by 0.1f,
+- * 1.0f, 0.16f and int 1, whose meaning is not known.
+- */
+-static const uint8_t pico_wake_reports[3][PICO_REPORT_SIZE] = {
+-    {0xAA, 0x00, 0x00},
+-    {0xAA, 0x00, 0x01},
+-    {0xAA, 0x01, 0x65, 0x6F, 0x33, 0xCD, 0xCC, 0xCC, 0x3D, 0x00, 0x00, 0x80, 0x3F, 0x0A, 0xD7, 0x23, 0x3E, 0x01},
+-};
+-
+ static inline float
+ pico_ipd_from_byte(uint8_t b)
+ {
+ 	return ((float)b + 578.0f) / 10000.0f;
+ }
+ 
+-static inline int16_t
+-pico_read_i16_be(const uint8_t *buf)
+-{
+-	return (int16_t)((uint16_t)buf[0] << 8 | buf[1]);
+-}
+-
+-static inline uint64_t
+-pico_read_u64_be(const uint8_t *buf)
+-{
+-	uint64_t v = 0;
+-	for (int i = 0; i < 8; i++) {
+-		v = (v << 8) | buf[i];
+-	}
+-	return v;
+-}
+ 
+ 
+ /*
+@@ -418,7 +371,7 @@ pico_read_calibration(struct pico_hmd *p)
+ 	bool have_ipd = false;
+ 
+ 	while (!(have_ipd && p->have_offsets) && os_monotonic_get_ns() < deadline) {
+-		int ret = h_hid_read(p->hid, buf, sizeof(buf), 100);
++		int ret = h_hid_read(p->sys->hid, buf, sizeof(buf), 100);
+ 		if (ret < 0) {
+ 			PICO_ERROR(p, "h_hid_read: %i", ret);
+ 			break;
+@@ -474,138 +427,49 @@ pico_read_calibration(struct pico_hmd *p)
+ }
+ 
+ /*!
+- * Map the device clock onto the host clock.
+- *
+- * The offset is the smallest (arrival - device time) seen over the last one to
+- * two seconds: the minimum strips the USB and scheduling delay, and the window
+- * follows the drift between the clocks (~60 ppm). Host arrival times alone
+- * jitter by about a millisecond.
++ * One HMD pose report, from the system's reader with the system lock held.
+  */
+-struct pico_clock
+-{
+-	int64_t cur_min, prev_min, bucket_start_ns, last_ns;
+-};
+-
+-static int64_t
+-pico_clock_map(struct pico_clock *c, int64_t device_ns, int64_t now_ns)
++void
++pico_hmd_handle_report(struct pico_hmd *p, const uint8_t *buf, int64_t t, int64_t now_ns)
+ {
+-	const int64_t d = now_ns - device_ns;
+-	if (d < c->cur_min) {
+-		c->cur_min = d;
++	struct xrt_pose pose;
++	memcpy(&pose.orientation, buf + PICO_OFF_QUAT, sizeof(pose.orientation));
++	memcpy(&pose.position, buf + PICO_OFF_POS, sizeof(pose.position));
++
++	// A sleeping headset repeats its pose bytes exactly.
++	const bool changed = memcmp(buf + PICO_OFF_QUAT, p->previous, sizeof(p->previous)) != 0;
++	memcpy(p->previous, buf + PICO_OFF_QUAT, sizeof(p->previous));
++
++	// The gyro is in the head frame; the relation wants the world frame.
++	const struct xrt_vec3 gyro = {
++	    pico_read_i16_be(buf + PICO_OFF_GYRO + 0) * PICO_GYRO_SCALE,
++	    pico_read_i16_be(buf + PICO_OFF_GYRO + 2) * PICO_GYRO_SCALE,
++	    pico_read_i16_be(buf + PICO_OFF_GYRO + 4) * PICO_GYRO_SCALE,
++	};
++	struct xrt_vec3 angular;
++	math_quat_rotate_vec3(&pose.orientation, &gyro, &angular);
++
++	/*
++	 * The report's own velocity (bytes 31..36) is that of the IMU, some
++	 * 6 cm from the tracked point, so it reads high under rotation; a
++	 * short position difference is used instead.
++	 */
++	struct xrt_space_relation rel;
++	pico_velocity_push(&p->velocity, t, &pose, &angular, &rel);
++	m_relation_history_push(p->history, &rel, t);
++
++	const float ipd = pico_ipd_from_byte(buf[PICO_OFF_IPD]);
++
++	p->pose = pose;
++	p->report_count++;
++	if (changed) {
++		p->last_change_ns = now_ns;
+ 	}
+-	if (now_ns - c->bucket_start_ns > U_TIME_1S_IN_NS) {
+-		c->prev_min = c->cur_min;
+-		c->cur_min = d;
+-		c->bucket_start_ns = now_ns;
++	// The eye separation follows the slider live; the lens zone needs a restart.
++	if (fabsf(ipd - p->hw_ipd_m) > 1e-6f) {
++		PICO_INFO(p, "Headset IPD %.1f -> %.1f mm", p->hw_ipd_m * 1000.0f, ipd * 1000.0f);
++		p->hw_ipd_m = ipd;
+ 	}
+-
+-	int64_t t = device_ns + (c->prev_min < c->cur_min ? c->prev_min : c->cur_min);
+-	if (t <= c->last_ns) {
+-		t = c->last_ns + 1;
+-	}
+-	c->last_ns = t;
+-	return t;
+-}
+-
+-static void *
+-pico_read_thread(void *ptr)
+-{
+-	struct pico_hmd *p = (struct pico_hmd *)ptr;
+-	U_TRACE_SET_THREAD_NAME("Pico");
+-
+-	uint8_t buf[PICO_REPORT_SIZE];
+-	// Pose bytes of the previous report: a sleeping headset repeats them exactly.
+-	uint8_t previous[PICO_OFF_POS + 12 - PICO_OFF_QUAT] = {0};
+-	struct pico_clock clock = {INT64_MAX, INT64_MAX, 0, 0};
+-
+-	// Recent samples, for the position-difference velocity.
+-	struct
+-	{
+-		int64_t t;
+-		struct xrt_vec3 position;
+-	} ring[PICO_VEL_RING];
+-	uint32_t ring_count = 0;
+-
+-	os_thread_helper_lock(&p->oth);
+-	while (os_thread_helper_is_running_locked(&p->oth)) {
+-		os_thread_helper_unlock(&p->oth);
+-
+-		int ret = h_hid_read(p->hid, buf, sizeof(buf), 100);
+-		if (ret < 0) {
+-			PICO_ERROR(p, "h_hid_read: %i", ret);
+-			os_thread_helper_lock(&p->oth);
+-			break;
+-		}
+-		if (ret < PICO_REPORT_SIZE || buf[0] != PICO_REPORT_ID || buf[2] != PICO_TYPE_HMD) {
+-			os_thread_helper_lock(&p->oth);
+-			continue;
+-		}
+-
+-		struct xrt_pose pose;
+-		memcpy(&pose.orientation, buf + PICO_OFF_QUAT, sizeof(pose.orientation));
+-		memcpy(&pose.position, buf + PICO_OFF_POS, sizeof(pose.position));
+-
+-		const int64_t now_ns = os_monotonic_get_ns();
+-		const bool changed = memcmp(buf + PICO_OFF_QUAT, previous, sizeof(previous)) != 0;
+-		memcpy(previous, buf + PICO_OFF_QUAT, sizeof(previous));
+-
+-		const int64_t device_ns = (int64_t)pico_read_u64_be(buf + PICO_OFF_TIME);
+-		const int64_t t = pico_clock_map(&clock, device_ns, now_ns);
+-
+-		struct xrt_space_relation rel = XRT_SPACE_RELATION_ZERO;
+-		rel.pose = pose;
+-		rel.relation_flags = XRT_SPACE_RELATION_ORIENTATION_VALID_BIT | XRT_SPACE_RELATION_POSITION_VALID_BIT |
+-		                     XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT |
+-		                     XRT_SPACE_RELATION_POSITION_TRACKED_BIT |
+-		                     XRT_SPACE_RELATION_ANGULAR_VELOCITY_VALID_BIT;
+-
+-		// The gyro is in the head frame; the relation wants the world frame.
+-		const struct xrt_vec3 gyro = {
+-		    pico_read_i16_be(buf + PICO_OFF_GYRO + 0) * PICO_GYRO_SCALE,
+-		    pico_read_i16_be(buf + PICO_OFF_GYRO + 2) * PICO_GYRO_SCALE,
+-		    pico_read_i16_be(buf + PICO_OFF_GYRO + 4) * PICO_GYRO_SCALE,
+-		};
+-		math_quat_rotate_vec3(&pose.orientation, &gyro, &rel.angular_velocity);
+-
+-		/*
+-		 * The report's own velocity (bytes 31..36) is that of the IMU, some
+-		 * 6 cm from the tracked point, so it reads high under rotation; a
+-		 * short position difference is used instead.
+-		 */
+-		ring[ring_count % PICO_VEL_RING].t = t;
+-		ring[ring_count % PICO_VEL_RING].position = pose.position;
+-		ring_count++;
+-		if (ring_count > PICO_VEL_BACK) {
+-			const uint32_t i = (ring_count - 1 - PICO_VEL_BACK) % PICO_VEL_RING;
+-			const float dt = (float)time_ns_to_s(t - ring[i].t);
+-			if (dt > 1e-4f && dt < 0.1f) {
+-				const struct xrt_vec3 *old = &ring[i].position;
+-				rel.linear_velocity.x = (pose.position.x - old->x) / dt;
+-				rel.linear_velocity.y = (pose.position.y - old->y) / dt;
+-				rel.linear_velocity.z = (pose.position.z - old->z) / dt;
+-				rel.relation_flags |= XRT_SPACE_RELATION_LINEAR_VELOCITY_VALID_BIT;
+-			}
+-		}
+-
+-		m_relation_history_push(p->history, &rel, t);
+-
+-		const float ipd = pico_ipd_from_byte(buf[PICO_OFF_IPD]);
+-
+-		os_thread_helper_lock(&p->oth);
+-		p->pose = pose;
+-		p->report_count++;
+-		if (changed) {
+-			p->last_change_ns = now_ns;
+-		}
+-		// The eye separation follows the slider live; the lens zone needs a restart.
+-		if (fabsf(ipd - p->hw_ipd_m) > 1e-6f) {
+-			PICO_INFO(p, "Headset IPD %.1f -> %.1f mm", p->hw_ipd_m * 1000.0f, ipd * 1000.0f);
+-			p->hw_ipd_m = ipd;
+-		}
+-	}
+-	os_thread_helper_unlock(&p->oth);
+-
+-	return NULL;
+ }
+ 
+ 
+@@ -628,10 +492,10 @@ pico_hmd_get_tracked_pose(struct xrt_device *xdev,
+ 		return XRT_ERROR_INPUT_UNSUPPORTED;
+ 	}
+ 
+-	os_thread_helper_lock(&p->oth);
++	os_thread_helper_lock(&p->sys->oth);
+ 	const struct xrt_pose pose = p->pose;
+ 	const int64_t last_change_ns = p->last_change_ns;
+-	os_thread_helper_unlock(&p->oth);
++	os_thread_helper_unlock(&p->sys->oth);
+ 
+ 	// A frozen stream is a sleeping headset repeating its last pose.
+ 	const bool live = last_change_ns != 0 && os_monotonic_get_ns() - last_change_ns < PICO_STALE_NS;
+@@ -671,9 +535,9 @@ pico_hmd_get_view_poses(struct xrt_device *xdev,
+ {
+ 	struct pico_hmd *p = pico_hmd(xdev);
+ 
+-	os_thread_helper_lock(&p->oth);
++	os_thread_helper_lock(&p->sys->oth);
+ 	const float ipd_m = p->hw_ipd_m;
+-	os_thread_helper_unlock(&p->oth);
++	os_thread_helper_unlock(&p->sys->oth);
+ 
+ 	const struct xrt_vec3 eye_relation = {ipd_m > 0.0f ? ipd_m : PICO_IPD_DEFAULT_M, 0.0f, 0.0f};
+ 	return u_device_get_view_poses(xdev, &eye_relation, at_timestamp_ns, view_type, view_count, out_head_relation,
+@@ -685,15 +549,18 @@ pico_hmd_destroy(struct xrt_device *xdev)
+ {
+ 	struct pico_hmd *p = pico_hmd(xdev);
+ 
+-	// Stop the thread before tearing down what it uses.
+-	os_thread_helper_destroy(&p->oth);
++	// After this the reader no longer calls into this device.
++	if (p->sys != NULL) {
++		os_thread_helper_lock(&p->sys->oth);
++		if (p->sys->hmd == p) {
++			p->sys->hmd = NULL;
++		}
++		os_thread_helper_unlock(&p->sys->oth);
++	}
+ 
+ 	m_relation_history_destroy(&p->history);
+ 
+-	if (p->hid != NULL) {
+-		h_hid_destroy(p->hid);
+-		p->hid = NULL;
+-	}
++	pico_system_reference(&p->sys, NULL);
+ 
+ 	u_var_remove_root(p);
+ 	u_device_free(&p->base);
+@@ -707,27 +574,18 @@ pico_hmd_destroy(struct xrt_device *xdev)
+  */
+ 
+ struct xrt_device *
+-pico_hmd_create(struct h_hid_device *hid, const char *serial)
++pico_hmd_create(struct pico_system *sys, const char *serial)
+ {
+-	enum u_device_alloc_flags flags = U_DEVICE_ALLOC_HMD | U_DEVICE_ALLOC_TRACKING_NONE;
++	enum u_device_alloc_flags flags = U_DEVICE_ALLOC_HMD;
+ 	struct pico_hmd *p = U_DEVICE_ALLOCATE(struct pico_hmd, flags, 1, 0);
+ 	if (p == NULL) {
+-		h_hid_destroy(hid);
+ 		return NULL;
+ 	}
+ 
+-	p->hid = hid;
+ 	p->log_level = debug_get_log_option_pico_log();
+ 	p->pose = (struct xrt_pose)XRT_POSE_IDENTITY;
+-
+-	// First, so that every error path can call destroy.
+-	int ret = os_thread_helper_init(&p->oth);
+-	if (ret != 0) {
+-		PICO_ERROR(p, "Failed to init thread helper: %i", ret);
+-		h_hid_destroy(hid);
+-		u_device_free(&p->base);
+-		return NULL;
+-	}
++	m_relation_history_create(&p->history);
++	pico_system_reference(&p->sys, sys);
+ 
+ 	u_device_populate_function_pointers(&p->base, pico_hmd_get_tracked_pose, pico_hmd_destroy);
+ 	p->base.get_view_poses = pico_hmd_get_view_poses;
+@@ -737,24 +595,13 @@ pico_hmd_create(struct h_hid_device *hid, const char *serial)
+ 	p->base.inputs[0].name = XRT_INPUT_GENERIC_HEAD_POSE;
+ 	p->base.supported.orientation_tracking = true;
+ 	p->base.supported.position_tracking = true;
+-	p->base.tracking_origin->type = XRT_TRACKING_TYPE_OTHER;
+-	snprintf(p->base.tracking_origin->name, XRT_TRACKING_NAME_LEN, "Pico Neo 3 Link inside-out tracking");
++	p->base.tracking_origin = &sys->origin;
+ 
+ 	snprintf(p->base.str, XRT_DEVICE_NAME_LEN, "Pico Neo 3 Link");
+ 	snprintf(p->base.serial, XRT_DEVICE_NAME_LEN, "%s",
+ 	         serial != NULL && serial[0] != '\0' ? serial : "Pico Neo 3 Link");
+ 
+-	m_relation_history_create(&p->history);
+-
+-	for (size_t i = 0; i < ARRAY_SIZE(pico_wake_reports); i++) {
+-		ret = h_hid_write(p->hid, pico_wake_reports[i], PICO_REPORT_SIZE);
+-		if (ret != PICO_REPORT_SIZE) {
+-			PICO_ERROR(p, "Failed to write wake report %zu: %i", i, ret);
+-			pico_hmd_destroy(&p->base);
+-			return NULL;
+-		}
+-	}
+-
++	// Reads the pipe directly: the system's reader has not started yet.
+ 	pico_read_calibration(p);
+ 	pico_setup_optics(p, p->hw_ipd_m > 0.0f ? p->hw_ipd_m : PICO_IPD_DEFAULT_M);
+ 	pico_setup_views(p);
+@@ -762,12 +609,9 @@ pico_hmd_create(struct h_hid_device *hid, const char *serial)
+ 	p->base.compute_distortion = pico_hmd_compute_distortion;
+ 	u_distortion_mesh_fill_in_compute(&p->base);
+ 
+-	ret = os_thread_helper_start(&p->oth, pico_read_thread, p);
+-	if (ret != 0) {
+-		PICO_ERROR(p, "Failed to start the read thread: %i", ret);
+-		pico_hmd_destroy(&p->base);
+-		return NULL;
+-	}
++	os_thread_helper_lock(&sys->oth);
++	sys->hmd = p;
++	os_thread_helper_unlock(&sys->oth);
+ 
+ 	u_var_add_root(p, "Pico Neo 3 Link", true);
+ 	u_var_add_pose(p, &p->pose, "pose");
+diff --git a/src/xrt/drivers/pico/pico_interface.h b/src/xrt/drivers/pico/pico_interface.h
+index 885452be..5941026d 100644
+--- a/src/xrt/drivers/pico/pico_interface.h
++++ b/src/xrt/drivers/pico/pico_interface.h
+@@ -24,7 +24,8 @@ extern "C" {
+  * The image goes over plain DisplayPort; the headset needs an EDID override (or
+  * a kernel quirk) that marks it non-desktop so it can be leased. Head poses come
+  * from the headset's own inside-out tracking over a vendor HID pipe on the USB
+- * device that shares the Link cable. HMD only for now.
++ * device that shares the Link cable, as do the controllers' poses, buttons and
++ * vibration.
+  */
+ 
+ //! USB vendor ID of the Link cable's USB device.
+@@ -35,22 +36,31 @@ extern "C" {
+ #define PICO_HID_IFACE 3
+ 
+ struct h_hid_device;
++struct xrt_device;
+ 
+ /*!
+- * Create the Pico Neo 3 Link HMD.
++ * Create the Pico Neo 3 Link HMD and its two controllers.
+  *
+- * Starts the pose stream and reads the per-unit lens calibration, which takes
+- * about a second.
++ * Starts the pose streams and reads the per-unit lens calibration, which takes
++ * about a second. The three devices share the HID pipe; the last one destroyed
++ * closes it.
+  *
+- * @param hid    The opened HID interface; owned by the device from here on,
+- *               also when creation fails.
+- * @param serial USB serial number string, may be NULL or empty.
++ * @param hid       The opened HID interface; owned by the driver from here on,
++ *                  also when creation fails.
++ * @param serial    USB serial number string, may be NULL or empty.
++ * @param out_hmd   The HMD.
++ * @param out_left  The left controller.
++ * @param out_right The right controller.
+  *
+- * @return The device, or NULL on failure.
++ * @return 0 on success; on failure nothing is returned and nothing is left open.
+  * @ingroup drv_pico
+  */
+-struct xrt_device *
+-pico_hmd_create(struct h_hid_device *hid, const char *serial);
++int
++pico_create_devices(struct h_hid_device *hid,
++                    const char *serial,
++                    struct xrt_device **out_hmd,
++                    struct xrt_device **out_left,
++                    struct xrt_device **out_right);
+ 
+ #ifdef __cplusplus
+ }
+diff --git a/src/xrt/drivers/pico/pico_internal.h b/src/xrt/drivers/pico/pico_internal.h
+new file mode 100644
+index 00000000..22756221
+--- /dev/null
++++ b/src/xrt/drivers/pico/pico_internal.h
+@@ -0,0 +1,206 @@
++// Copyright 2026, Kios Antares.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  Pico Neo 3 Link: what the HMD, controllers and HID reader share.
++ * @author Kios Antares <23299592+KiosAntares@users.noreply.github.com>
++ * @ingroup drv_pico
++ */
++
++#pragma once
++
++#include "xrt/xrt_defines.h"
++#include "xrt/xrt_tracking.h"
++
++#include "os/os_threading.h"
++
++#include "util/u_logging.h"
++
++#include <stdint.h>
++
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++struct h_hid_device;
++struct pico_hmd;
++struct pico_controller;
++
++/*
++ * HID reports, both directions: 64 bytes, report ID 0xAA, no feature reports.
++ * IN reports are typed by byte 2 (byte 1 is a status byte, not an identity):
++ * 0x01 is the HMD pose, 0x22 / 0x42 the left / right controller, type 3
++ * (byte 2 >> 5) a ~1 Hz heartbeat with the lens calibration, type 4 the
++ * guardian boundary.
++ */
++#define PICO_REPORT_SIZE 64
++#define PICO_REPORT_ID 0xAA
++#define PICO_TYPE_HMD 0x01
++#define PICO_TYPE_LEFT 0x22
++#define PICO_TYPE_RIGHT 0x42
++#define PICO_TYPE_HEARTBEAT 3
++
++/*
++ * Pose report layout, shared by the HMD and the controllers, 200 to 250 Hz
++ * per device. The pose is already in OpenXR's convention: an (x, y, z, w)
++ * quaternion and a position in metres, +X right, +Y up, -Z forward.
++ */
++#define PICO_OFF_QUAT 3  //!< 4 x float32 LE
++#define PICO_OFF_POS 19  //!< 3 x float32 LE, metres
++#define PICO_OFF_GYRO 43 //!< 3 x int16 BE, 0.01 rad/s
++#define PICO_OFF_TIME 55 //!< uint64 BE, device clock in ns
++#define PICO_POSE_BYTES (PICO_OFF_POS + 12 - PICO_OFF_QUAT)
++
++//! A sleeping device repeats its last pose; one that stops changing is untracked.
++#define PICO_STALE_NS (500 * U_TIME_1MS_IN_NS)
++
++//! Never extrapolate further than this past the newest sample.
++#define PICO_PREDICT_MAX_NS (60 * U_TIME_1MS_IN_NS)
++
++//! Linear velocity is the position difference over this many distinct samples.
++#define PICO_VEL_BACK 2
++#define PICO_VEL_RING 4
++
++/*!
++ * The HID pipe and the thread that reads it, shared by the HMD and the two
++ * controllers. Each of them holds a reference; the last one to go stops the
++ * thread and closes the pipe.
++ */
++struct pico_system
++{
++	//! All devices share one tracking origin: the headset's inside-out tracking.
++	struct xrt_tracking_origin origin;
++
++	struct xrt_reference ref;
++
++	struct h_hid_device *hid;
++	struct os_thread_helper oth;
++
++	//! Serialises writes (haptics from two controllers) and guards the controllers' haptic state.
++	struct os_mutex write_lock;
++
++	/*!
++	 * Devices that receive reports, guarded by oth's mutex. The reader calls
++	 * them with the mutex held, so a device that clears its pointer here gets
++	 * no further calls.
++	 */
++	struct pico_hmd *hmd;
++	struct pico_controller *controllers[2];
++
++	enum u_logging_level log_level;
++};
++
++/*!
++ * Linear velocity from the position difference over the last few distinct
++ * samples, the way the HMD has always done it.
++ */
++struct pico_velocity
++{
++	struct
++	{
++		int64_t t;
++		struct xrt_vec3 position;
++		struct xrt_quat orientation;
++	} ring[PICO_VEL_RING];
++	uint32_t count;
++};
++
++
++/*
++ *
++ * System.
++ *
++ */
++
++/*!
++ * Takes ownership of @p hid (also on failure) and starts the pose streams. The
++ * read thread starts with @ref pico_system_start, so the HMD can first read
++ * its calibration directly.
++ */
++struct pico_system *
++pico_system_create(struct h_hid_device *hid);
++
++int
++pico_system_start(struct pico_system *sys);
++
++void
++pico_system_destroy(struct pico_system *sys);
++
++static inline void
++pico_system_reference(struct pico_system **dst, struct pico_system *src)
++{
++	struct pico_system *old_dst = *dst;
++
++	if (old_dst == src) {
++		return;
++	}
++
++	if (src) {
++		xrt_reference_inc(&src->ref);
++	}
++
++	*dst = src;
++
++	if (old_dst) {
++		if (xrt_reference_dec_and_is_zero(&old_dst->ref)) {
++			pico_system_destroy(old_dst);
++		}
++	}
++}
++
++//! Write one 64-byte report.
++int
++pico_system_write(struct pico_system *sys, const uint8_t *report);
++
++int16_t
++pico_read_i16_be(const uint8_t *buf);
++
++uint64_t
++pico_read_u64_be(const uint8_t *buf);
++
++/*!
++ * Push a new pose into the velocity ring and fill @p rel: the pose, the
++ * position difference as linear velocity and, when @p angular is NULL, the
++ * orientation difference as angular velocity (world frame).
++ */
++void
++pico_velocity_push(struct pico_velocity *v,
++                   int64_t t,
++                   const struct xrt_pose *pose,
++                   const struct xrt_vec3 *angular,
++                   struct xrt_space_relation *rel);
++
++
++/*
++ *
++ * HMD.
++ *
++ */
++
++struct xrt_device *
++pico_hmd_create(struct pico_system *sys, const char *serial);
++
++//! Called by the reader with the system lock held.
++void
++pico_hmd_handle_report(struct pico_hmd *p, const uint8_t *buf, int64_t t, int64_t now_ns);
++
++
++/*
++ *
++ * Controllers.
++ *
++ */
++
++//! @p index 0 is the left controller (0x22), 1 the right (0x42).
++struct xrt_device *
++pico_controller_create(struct pico_system *sys, uint32_t index);
++
++//! Called by the reader with the system lock held.
++void
++pico_controller_handle_report(struct pico_controller *c, const uint8_t *buf, int64_t t, int64_t now_ns);
++
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/src/xrt/drivers/pico/pico_system.c b/src/xrt/drivers/pico/pico_system.c
+new file mode 100644
+index 00000000..a03ef57f
+--- /dev/null
++++ b/src/xrt/drivers/pico/pico_system.c
+@@ -0,0 +1,332 @@
++// Copyright 2026, Kios Antares.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  Pico Neo 3 Link: the HID pipe and its reader, shared by all devices.
++ * @author Kios Antares <23299592+KiosAntares@users.noreply.github.com>
++ * @ingroup drv_pico
++ */
++
++#include "hid/h_hid.h"
++#include "os/os_threading.h"
++#include "os/os_time.h"
++
++#include "math/m_api.h"
++
++#include "util/u_debug.h"
++#include "util/u_logging.h"
++#include "util/u_misc.h"
++#include "util/u_time.h"
++#include "util/u_trace_marker.h"
++#include "util/u_tracking_origin.h"
++
++#include "xrt/xrt_device.h"
++
++#include "pico_interface.h"
++#include "pico_internal.h"
++
++#include <stdlib.h>
++#include <string.h>
++
++
++DEBUG_GET_ONCE_LOG_OPTION(pico_log, "PICO_LOG", U_LOGGING_INFO)
++
++#define PICO_SYS_ERROR(sys, ...) U_LOG_IFL_E((sys)->log_level, __VA_ARGS__)
++
++/*!
++ * The reports that start the pose streams; until then the pipe only carries
++ * the guardian stream and the heartbeat. Pico's driver sends them as "request
++ * chaperone data" and "request sensor data".
++ */
++static const uint8_t pico_start_reports[2][PICO_REPORT_SIZE] = {
++    {PICO_REPORT_ID, 0x00, 0x00},
++    {PICO_REPORT_ID, 0x00, 0x01},
++};
++
++
++/*
++ *
++ * Helpers.
++ *
++ */
++
++int16_t
++pico_read_i16_be(const uint8_t *buf)
++{
++	return (int16_t)((uint16_t)buf[0] << 8 | buf[1]);
++}
++
++uint64_t
++pico_read_u64_be(const uint8_t *buf)
++{
++	uint64_t v = 0;
++	for (int i = 0; i < 8; i++) {
++		v = v << 8 | buf[i];
++	}
++	return v;
++}
++
++void
++pico_velocity_push(struct pico_velocity *v,
++                   int64_t t,
++                   const struct xrt_pose *pose,
++                   const struct xrt_vec3 *angular,
++                   struct xrt_space_relation *rel)
++{
++	U_ZERO(rel);
++	rel->pose = *pose;
++	rel->relation_flags = XRT_SPACE_RELATION_ORIENTATION_VALID_BIT | XRT_SPACE_RELATION_POSITION_VALID_BIT |
++	                      XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT | XRT_SPACE_RELATION_POSITION_TRACKED_BIT;
++
++	if (angular != NULL) {
++		rel->angular_velocity = *angular;
++		rel->relation_flags |= XRT_SPACE_RELATION_ANGULAR_VELOCITY_VALID_BIT;
++	}
++
++	v->ring[v->count % PICO_VEL_RING].t = t;
++	v->ring[v->count % PICO_VEL_RING].position = pose->position;
++	v->ring[v->count % PICO_VEL_RING].orientation = pose->orientation;
++	v->count++;
++
++	if (v->count <= PICO_VEL_BACK) {
++		return;
++	}
++
++	const uint32_t i = (v->count - 1 - PICO_VEL_BACK) % PICO_VEL_RING;
++	const float dt = (float)time_ns_to_s(t - v->ring[i].t);
++	if (!(dt > 1e-4f && dt < 0.1f)) {
++		return;
++	}
++
++	const struct xrt_vec3 *old = &v->ring[i].position;
++	rel->linear_velocity.x = (pose->position.x - old->x) / dt;
++	rel->linear_velocity.y = (pose->position.y - old->y) / dt;
++	rel->linear_velocity.z = (pose->position.z - old->z) / dt;
++	rel->relation_flags |= XRT_SPACE_RELATION_LINEAR_VELOCITY_VALID_BIT;
++
++	if (angular == NULL) {
++		math_quat_finite_difference(&v->ring[i].orientation, &pose->orientation, dt, &rel->angular_velocity);
++		rel->relation_flags |= XRT_SPACE_RELATION_ANGULAR_VELOCITY_VALID_BIT;
++	}
++}
++
++
++/*
++ *
++ * Clock.
++ *
++ */
++
++/*!
++ * Map the device clock onto the host clock.
++ *
++ * The offset is the smallest (arrival - device time) seen over the last one to
++ * two seconds: the minimum strips the USB and scheduling delay, and the window
++ * follows the drift between the clocks (~60 ppm). Host arrival times alone
++ * jitter by about a millisecond. All three pose streams carry the same clock.
++ */
++struct pico_clock
++{
++	int64_t cur_min, prev_min, bucket_start_ns, last_ns;
++};
++
++static int64_t
++pico_clock_map(struct pico_clock *c, int64_t device_ns, int64_t now_ns)
++{
++	const int64_t d = now_ns - device_ns;
++	if (d < c->cur_min) {
++		c->cur_min = d;
++	}
++	if (now_ns - c->bucket_start_ns > U_TIME_1S_IN_NS) {
++		c->prev_min = c->cur_min;
++		c->cur_min = d;
++		c->bucket_start_ns = now_ns;
++	}
++
++	int64_t t = device_ns + (c->prev_min < c->cur_min ? c->prev_min : c->cur_min);
++	if (t <= c->last_ns) {
++		t = c->last_ns + 1;
++	}
++	c->last_ns = t;
++	return t;
++}
++
++
++/*
++ *
++ * Reader.
++ *
++ */
++
++static void *
++pico_system_thread(void *ptr)
++{
++	struct pico_system *sys = (struct pico_system *)ptr;
++	U_TRACE_SET_THREAD_NAME("Pico");
++
++	uint8_t buf[PICO_REPORT_SIZE];
++	struct pico_clock clock = {INT64_MAX, INT64_MAX, 0, 0};
++
++	os_thread_helper_lock(&sys->oth);
++	while (os_thread_helper_is_running_locked(&sys->oth)) {
++		os_thread_helper_unlock(&sys->oth);
++
++		int ret = h_hid_read(sys->hid, buf, sizeof(buf), 100);
++		if (ret < 0) {
++			PICO_SYS_ERROR(sys, "h_hid_read: %i", ret);
++			os_thread_helper_lock(&sys->oth);
++			break;
++		}
++
++		const bool pose_report =
++		    ret >= PICO_REPORT_SIZE && buf[0] == PICO_REPORT_ID &&
++		    (buf[2] == PICO_TYPE_HMD || buf[2] == PICO_TYPE_LEFT || buf[2] == PICO_TYPE_RIGHT);
++		if (!pose_report) {
++			os_thread_helper_lock(&sys->oth);
++			continue;
++		}
++
++		const int64_t now_ns = os_monotonic_get_ns();
++		const int64_t device_ns = (int64_t)pico_read_u64_be(buf + PICO_OFF_TIME);
++		const int64_t t = pico_clock_map(&clock, device_ns, now_ns);
++
++		os_thread_helper_lock(&sys->oth);
++		switch (buf[2]) {
++		case PICO_TYPE_HMD:
++			if (sys->hmd != NULL) {
++				pico_hmd_handle_report(sys->hmd, buf, t, now_ns);
++			}
++			break;
++		case PICO_TYPE_LEFT:
++			if (sys->controllers[0] != NULL) {
++				pico_controller_handle_report(sys->controllers[0], buf, t, now_ns);
++			}
++			break;
++		case PICO_TYPE_RIGHT:
++			if (sys->controllers[1] != NULL) {
++				pico_controller_handle_report(sys->controllers[1], buf, t, now_ns);
++			}
++			break;
++		default: break;
++		}
++	}
++	os_thread_helper_unlock(&sys->oth);
++
++	return NULL;
++}
++
++
++/*
++ *
++ * 'Exported' functions.
++ *
++ */
++
++struct pico_system *
++pico_system_create(struct h_hid_device *hid)
++{
++	struct pico_system *sys = U_TYPED_CALLOC(struct pico_system);
++	if (sys == NULL) {
++		h_hid_destroy(hid);
++		return NULL;
++	}
++
++	sys->hid = hid;
++	sys->log_level = debug_get_log_option_pico_log();
++	sys->ref.count = 1;
++
++	if (os_thread_helper_init(&sys->oth) != 0) {
++		PICO_SYS_ERROR(sys, "Failed to init thread helper");
++		h_hid_destroy(hid);
++		free(sys);
++		return NULL;
++	}
++
++	if (os_mutex_init(&sys->write_lock) != 0) {
++		PICO_SYS_ERROR(sys, "Failed to init mutex");
++		os_thread_helper_destroy(&sys->oth);
++		h_hid_destroy(hid);
++		free(sys);
++		return NULL;
++	}
++
++	u_tracking_origin_init(&sys->origin, XRT_TRACKING_TYPE_OTHER, "Pico Neo 3 Link inside-out tracking");
++
++	for (size_t i = 0; i < ARRAY_SIZE(pico_start_reports); i++) {
++		int ret = pico_system_write(sys, pico_start_reports[i]);
++		if (ret != PICO_REPORT_SIZE) {
++			PICO_SYS_ERROR(sys, "Failed to write start report %zu: %i", i, ret);
++			pico_system_destroy(sys);
++			return NULL;
++		}
++	}
++
++	return sys;
++}
++
++int
++pico_system_start(struct pico_system *sys)
++{
++	int ret = os_thread_helper_start(&sys->oth, pico_system_thread, sys);
++	if (ret != 0) {
++		PICO_SYS_ERROR(sys, "Failed to start the read thread: %i", ret);
++	}
++	return ret;
++}
++
++void
++pico_system_destroy(struct pico_system *sys)
++{
++	// Stops and joins the thread if it runs.
++	os_thread_helper_destroy(&sys->oth);
++
++	if (sys->hid != NULL) {
++		h_hid_destroy(sys->hid);
++		sys->hid = NULL;
++	}
++
++	os_mutex_destroy(&sys->write_lock);
++	free(sys);
++}
++
++int
++pico_system_write(struct pico_system *sys, const uint8_t *report)
++{
++	os_mutex_lock(&sys->write_lock);
++	int ret = h_hid_write(sys->hid, report, PICO_REPORT_SIZE);
++	os_mutex_unlock(&sys->write_lock);
++	return ret;
++}
++
++int
++pico_create_devices(struct h_hid_device *hid,
++                    const char *serial,
++                    struct xrt_device **out_hmd,
++                    struct xrt_device **out_left,
++                    struct xrt_device **out_right)
++{
++	// The builder's reference, dropped at the end; each device takes its own.
++	struct pico_system *sys = pico_system_create(hid);
++	if (sys == NULL) {
++		return -1;
++	}
++
++	struct xrt_device *hmd = pico_hmd_create(sys, serial);
++	struct xrt_device *left = hmd != NULL ? pico_controller_create(sys, 0) : NULL;
++	struct xrt_device *right = left != NULL ? pico_controller_create(sys, 1) : NULL;
++
++	if (right == NULL || pico_system_start(sys) != 0) {
++		xrt_device_destroy(&right);
++		xrt_device_destroy(&left);
++		xrt_device_destroy(&hmd);
++		pico_system_reference(&sys, NULL);
++		return -1;
++	}
++
++	pico_system_reference(&sys, NULL);
++
++	*out_hmd = hmd;
++	*out_left = left;
++	*out_right = right;
++	return 0;
++}
+diff --git a/src/xrt/targets/common/target_builder_pico.c b/src/xrt/targets/common/target_builder_pico.c
+index 50f702de..aaba95bf 100644
+--- a/src/xrt/targets/common/target_builder_pico.c
++++ b/src/xrt/targets/common/target_builder_pico.c
+@@ -71,6 +71,8 @@ pico_estimate_system(struct xrt_builder *xb,
+ 	    u_builder_find_prober_device(xpdevs, xpdev_count, PICO_VID, PICO_PID, XRT_BUS_TYPE_USB);
+ 	if (dev != NULL) {
+ 		estimate->certain.head = true;
++		estimate->certain.left = true;
++		estimate->certain.right = true;
+ 		estimate->certain.dof6 = true;
+ 	}
+ 
+@@ -121,13 +123,17 @@ pico_open_system_impl(struct xrt_builder *xb,
+ 	}
+ 
+ 	// Takes ownership of the HID device.
+-	struct xrt_device *head = pico_hmd_create(hid, (const char *)serial);
+-	if (head == NULL) {
++	struct xrt_device *head = NULL, *left = NULL, *right = NULL;
++	if (pico_create_devices(hid, (const char *)serial, &head, &left, &right) != 0) {
+ 		return XRT_ERROR_DEVICE_CREATION_FAILED;
+ 	}
+ 
+ 	xsysd->static_xdevs[xsysd->static_xdev_count++] = head;
++	xsysd->static_xdevs[xsysd->static_xdev_count++] = left;
++	xsysd->static_xdevs[xsysd->static_xdev_count++] = right;
+ 	tbo->head = head;
++	tbo->left = left;
++	tbo->right = right;
+ 
+ 	return XRT_SUCCESS;
+ }
+-- 
+2.56.1
+

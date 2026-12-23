@@ -9,15 +9,16 @@ cable, like a PC VR headset.
 
 ## Status
 
-Working and in daily use (Assetto Corsa through Steam/Proton, at 72 and 90 Hz).
+Working and in daily use (Assetto Corsa through Steam/Proton, at 72 and 90 Hz). Controllers work
+in the default build (tested in Beat Saber and Derail Valley).
 
 | | |
 |---|---|
 | Image | native DisplayPort, 1832 × 1920 per eye; **72 Hz** on any GPU, **90 Hz** with DSC |
-| Head tracking | 6-DoF from the headset's own inside-out tracking, 200 Hz over USB, device-clock timestamps, gyro-based prediction |
+| Head tracking | 6-DoF from the headset's own inside-out tracking, 200–250 Hz over USB, device-clock timestamps, gyro-based prediction |
 | Optics | Pico's lens model, chromatic correction and the per-unit factory calibration read from the headset |
-| Controllers | **not yet**: the input bytes are known from Pico's driver but not verified on Linux |
-| Haptics, guardian, audio | not yet |
+| Controllers | poses, buttons, trigger, grip and stick as the Pico Neo 3 controller profile (apps that only know Oculus Touch or the simple controller get them mapped), and vibration; default build only |
+| Guardian, audio | not yet |
 
 Tested on one setup: AMD RX 9070 XT (RADV), Linux 7.3, Hyprland 0.56, NixOS, Monado 25.1.0. The
 default build is now a port of the driver to Monado `main`, in daily testing.
@@ -46,7 +47,7 @@ every precondition with ok/FAIL.
 | document | contents |
 |----------|----------|
 | [docs/linux-setup.md](docs/linux-setup.md) | setup: EDID override, udev, build, run, Steam/Proton, troubleshooting |
-| [docs/hid-protocol.md](docs/hid-protocol.md) | the USB HID protocol: commands, pose reports, clock, gyro, IPD, calibration, controller input map, guardian stream |
+| [docs/hid-protocol.md](docs/hid-protocol.md) | the USB HID protocol: commands, vibration, pose reports, clock, gyro, IPD, calibration, controller input and pose, guardian stream |
 | [docs/display.md](docs/display.md) | DisplayPort: EDID, non-desktop, 72/90 Hz, DPCD, DSC, live override, Monado mode selection |
 | [docs/optics.md](docs/optics.md) | panel geometry, eye layout, distortion polynomial, chromatic aberration, IPD zones and per-eye calibration |
 | [docs/tracking.md](docs/tracking.md) | pose frame, device-clock timestamps, prediction with the gyro, validation |

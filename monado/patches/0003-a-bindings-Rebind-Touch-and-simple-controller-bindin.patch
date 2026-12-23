@@ -1,0 +1,65 @@
+From c395b2dd7a9291735781884e9ac15b9271faf42c Mon Sep 17 00:00:00 2001
+From: Kios Antares <23299592+KiosAntares@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 14:59:34 +0100
+Subject: [PATCH 3/4] a/bindings: Rebind Touch and simple controller bindings
+ to the Pico Neo 3 controller
+
+The same mappings as for the Pico 4 controller, whose profile has the
+same inputs, so apps that only suggest bindings for the Oculus Touch or
+the simple controller can use a Pico Neo 3 controller.
+---
+ .../bindings/rebindings/50-touch_controller.json | 16 ++++++++++++++++
+ .../rebindings/80-simple_controller.json         | 10 ++++++++++
+ 2 files changed, 26 insertions(+)
+
+diff --git a/src/xrt/auxiliary/bindings/rebindings/50-touch_controller.json b/src/xrt/auxiliary/bindings/rebindings/50-touch_controller.json
+index f3638471..bc549a82 100644
+--- a/src/xrt/auxiliary/bindings/rebindings/50-touch_controller.json
++++ b/src/xrt/auxiliary/bindings/rebindings/50-touch_controller.json
+@@ -288,6 +288,22 @@
+ 			"/helper/controller/touch/stick_and_trigger_touch"
+ 		]
+ 	},
++	"touch_controller_to_pico_neo3_controller": {
++		"source_profile": "/interaction_profiles/oculus/touch_controller",
++		"target_profile": "/interaction_profiles/bytedance/pico_neo3_controller",
++		"helpers": [
++			"/helper/controller/identity/output",
++			"/helper/controller/identity/poses",
++			"/helper/controller/identity/squeeze",
++			"/helper/controller/identity/thumbstick",
++			"/helper/controller/identity/abxy",
++			"/helper/controller/identity/menu_and_system",
++			"/helper/controller/identity/trigger",
++			"/helper/controller/touch/no_proximity",
++			"/helper/controller/touch/no_thumbrest",
++			"/helper/controller/touch/stick_and_trigger_touch"
++		]
++	},
+ 	"touch_controller_to_generic_controller": {
+ 		"source_profile": "/interaction_profiles/oculus/touch_controller",
+ 		"target_profile": "/interaction_profiles/khr/generic_controller",
+diff --git a/src/xrt/auxiliary/bindings/rebindings/80-simple_controller.json b/src/xrt/auxiliary/bindings/rebindings/80-simple_controller.json
+index bcbcc113..d982ec65 100644
+--- a/src/xrt/auxiliary/bindings/rebindings/80-simple_controller.json
++++ b/src/xrt/auxiliary/bindings/rebindings/80-simple_controller.json
+@@ -159,6 +159,16 @@
+ 			"/helper/controller/simple/select_identifier_to_trigger"
+ 		]
+ 	},
++	"simple_to_pico_neo3_controller": {
++		"source_profile": "/interaction_profiles/khr/simple_controller",
++		"target_profile": "/interaction_profiles/bytedance/pico_neo3_controller",
++		"helpers": [
++			"/helper/controller/identity/menu",
++			"/helper/controller/identity/output",
++			"/helper/controller/identity/poses",
++			"/helper/controller/simple/select_identifier_to_trigger"
++		]
++	},
+ 	"simple_to_generic_controller": {
+ 		"source_profile": "/interaction_profiles/khr/simple_controller",
+ 		"target_profile": "/interaction_profiles/khr/generic_controller",
+-- 
+2.56.1
+

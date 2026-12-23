@@ -1,8 +1,8 @@
 # Pico Neo 3 Link: USB HID protocol (DisplayPort mode)
 
-State of knowledge on 2026-12-22. Sources, in order of weight:
+State of knowledge on 2026-12-23. Sources, in order of weight:
 
-1. **Live measurement on Linux** (hidraw), many sessions 2026-08-14 to 2026-12-22.
+1. **Live measurement on Linux** (hidraw), many sessions 2026-08-14 to 2026-12-23.
 2. **USB captures on Windows** (USBPcap): `captures/pass-a-nolink.pcap`, `pass-b-link.pcap`,
    `pass-b-connect.pcap` (Pico Connect only) and `pass-c-steamvr.pcap` (SteamVR + Pico's driver);
    the headset's serial number is overwritten with `X`s in the published copies.
@@ -46,22 +46,48 @@ The headset has two USB-C ports. The Link (DisplayPort) cable carries both the D
 
 ## Host → headset (EP 0x02)
 
-### Wake / start the tracking stream (verified)
+### Start the tracking stream (verified)
 
-Exactly what SteamVR + `driver_pico.dll` write at session start (3 writes in `pass-c-steamvr.pcap`,
-nothing else ever), replayed byte-for-byte on Linux:
+SteamVR + `driver_pico.dll` write three reports at session start (`pass-c-steamvr.pcap`, nothing
+else ever). Only the first two are needed (verified 2026-12-23: the pose streams start without the
+third):
 
 ```
 AA 00 00 00 00 ...                                       (rest zero, 64 bytes total)
 AA 00 01 00 00 ...
-AA 01 65 6F 33 | CD CC CC 3D | 00 00 80 3F | 0A D7 23 3E | 01 00 00 00 | 00 ...
-         "eo3"   0.1f          1.0f          0.16f         int 1
 ```
 
-After these, the pipe switches from its idle content (type-4 stream only) to the three pose
-streams plus the heartbeat. A 90 s run needed no re-arming. Which of the three writes is strictly
-required, and what `0.1 / 1.0 / 0.16 / 1` configure, is **unknown** (hypothesis: prediction or
-filter parameters; "eo3" mirrors the "ddrr" opcode style).
+Both are built by one function in Pico's driver, `AA 00 <n>`; the `n = 1` call is logged as
+"get chaperone data end request sensor", so `AA 00 01` reads as **request the sensor (pose)
+streams** and `AA 00 00` as the request that precedes it (hypothesis: request chaperone data).
+After them the pipe switches from its idle content (type-4 stream only) to the three pose streams
+plus the heartbeat. A 90 s run needed no re-arming.
+
+The third write in the capture is **not** a configuration command but a **vibration pulse** (next
+section): 0.1 s, frequency 1.0, amplitude 0.16, right controller. The "eo3" that used to be read
+as an opcode is the tail of the headset model string "neo3".
+
+### Vibration (verified 2026-12-23)
+
+```
+AA 01 65 6F 33 | duration f32 | frequency f32 | amplitude f32 | index u8 | 00 ...
+```
+
+| bytes | content |
+|-------|---------|
+| 1 | `0x01` |
+| 2..4 | `65 6F 33`: in Pico's driver, leftovers of the model string "neo3" in a reused buffer (byte 1 overwrites the "n"). Send them as is: a pulse with these bytes zeroed also vibrated but felt different (one test, not understood). |
+| 5..8 | duration, float32 LE, seconds |
+| 9..12 | frequency, float32 LE |
+| 13..16 | amplitude, float32 LE, 0..1 |
+| 17 | controller: **0 = left (`0x22`), 1 = right (`0x42`)** |
+
+Tested on both controllers (`tools/pico-controller-test.py haptics`): a 0.03 s pulse is shorter
+than a 0.3 s one (Pico's driver clamps to ≥ 0.1 s, the headset does not need it); amplitude 0.2
+vs 1.0 is clearly weaker vs stronger; frequency 1, 50 and 320 feel the same (one motor
+frequency; Pico's driver sends at least 1.0); a new command replaces the running one, so a pulse
+with amplitude 0 stops a long vibration (with a short taper). In streaming (Wi-Fi) mode Pico's
+driver sends the same request over UDP instead.
 
 ### Refresh-rate command (from Pico Link, untested on Linux)
 
@@ -97,9 +123,11 @@ unknown). **Key on `byte[2]`, never on `byte[1]`.**
 
 ### Rate and timing (verified)
 
-- **200 Hz per device** (5.000 ms device-clock steps, ±18 µs). Windows 2026-08-14: 4221 reports per
-  device in 21.1 s. Linux 2026-12-22: 800 HMD reports in 4.0 s. An August Linux measurement of
-  "~250 Hz" is believed to be an artefact (it counted reports already queued in the kernel buffer).
+- **200 to 250 Hz per device**, in device-clock steps of exactly 5 or 4 ms (±18 µs). Windows
+  2026-08-14: 4221 reports per device in 21.1 s (200 Hz). Linux 2026-12-22: 800 HMD reports in
+  4.0 s (200 Hz). Linux 2026-12-23, with both controllers awake: 212 and 221 reports/s, a mix of
+  5 and 4 ms steps (4 ms more often while the controllers moved). What sets the rate is unknown;
+  the driver does not depend on it (it uses the device clock).
 - Host arrival jitter is about ±1 ms (USB polling), so timestamp samples with the device clock,
   not with arrival time.
 - A device that is asleep (controller put down, headset off the face) keeps sending its **last pose
@@ -111,14 +139,14 @@ unknown). **Key on `byte[2]`, never on `byte[1]`.**
 | bytes | content | status |
 |-------|---------|--------|
 | 0 | `0xAA` report ID | verified |
-| 1 | status byte. HMD: 0x2E (Windows, Aug), 0x2C/0x2B/0x2A/0x2C (Linux, Aug), **94** (Dec, after hours on USB power). Controllers: always 5. | **hypothesis: battery** (HMD in %, controllers 0..5). Not an identity, not a counter (it went back up). |
+| 1 | status byte. HMD: 0x2E (Windows, Aug), 0x2C/0x2B/0x2A/0x2C (Linux, Aug), **94** (Dec 22, after hours on USB power), **100** (Dec 23, charged). Controllers: always 5. | **hypothesis: battery** (HMD in %, controllers 0..5). Not an identity, not a counter (it went back up). |
 | 2 | device / type (`0x01`, `0x22`, `0x42`) | verified |
 | 3..18 | orientation quaternion, 4 × float32 LE, order **(x, y, z, w)** | verified (norm 1.00000 over >27 000 reports; held level, `q[3]` ≈ ±0.994) |
 | 19..30 | position, 3 × float32 LE, metres | verified |
 | 31..36 | linear velocity, 3 × **int16 big-endian / 1000** → m/s | from Pico's driver; **verified** against d(pos)/dt: world frame, but the velocity **of the IMU**, offset ≈ (−56, −12, −56) mm in the head frame from the tracked point (lever-arm fit residual 2.5 mm/s). Reads ~25 % high under rotation. |
 | 37..42 | linear acceleration, 3 × int16 BE / 100 → m/s² | from Pico's driver; correlates only ~0.75 with d²(pos)/dt² (frame / IMU point not established) |
 | 43..48 | **angular velocity (gyro)**, 3 × int16 BE / 100 → rad/s, **in the head (body) frame** | from Pico's driver; **verified**: corr 0.999, scale 1.01, no lag (≤ half a sample) against the body-frame derivative of the quaternion (`re/tools/kin.py`, Aug capture and a live Linux capture) |
-| 49..54 | HMD: always zero. Controllers: **input state**, see below | controllers from Pico's driver |
+| 49..54 | HMD: always zero. Controllers: **input state**, see below | verified |
 | 55..62 | **device clock, uint64 big-endian, nanoseconds** — Pico's driver logs it as `hmd_time_stamp` | verified: monotonic, identical across the three streams, 5,000,000 per report, ~60 ppm off the host clock. Looks like headset uptime (4731 s into the Aug session, 7488 s on 2026-12-22). |
 | 63 | HMD: **IPD**, `(b + 578) / 10000` m. `0x78` → 69.8 mm, `60` → 63.8 mm | from Pico's driver; verified (follows the physical slider). On controller reports in Aug it read the same `0x78`; meaning there unknown. |
 
@@ -132,37 +160,56 @@ Pico's SteamVR driver fills `DriverPose_t` directly from these fields:
 `[Function] hmdpose` (default `0`), `result = Running_OK`, `deviceIsConnected` ← report byte 0 of
 its copy. It timestamps with host `QueryPerformanceCounter` at arrival, not with the device clock.
 
-### Controller input, bytes 49..54 (from Pico's driver, NOT yet verified on Linux)
+### Controller input, bytes 49..54 (verified 2026-12-23)
 
-Pico's driver decodes these into SteamVR input components. `L` = controller index 0 (`0x22`),
-`R` = index 1 (`0x42`). The Neo 3 controllers use the "joystick" branch (the other branch, for
-controller types 2/3 in a global set from config, maps the same bytes to a trackpad).
+Pico's driver decodes these bytes into SteamVR input; measured on Linux with
+`tools/pico-controllers.py` / `tools/pico-controller-test.py` on both controllers. `0x22` is the
+**left** controller (X/Y, menu), `0x42` the **right** (A/B, home) — verified by pressing, and by
+vibration index 0/1.
 
-| byte | bits / value | SteamVR path |
-|------|--------------|--------------|
-| 49 | bit 5 | `/input/application_menu/click` |
-| 49 | bit 4 | `/input/system/click` |
-| 50 | bit 0 | `/input/x/click` (L) or `/input/a/click` (R) |
-| 50 | bit 1 | `/input/x/touch` / `/input/a/touch` |
-| 50 | bit 2 | `/input/y/click` / `/input/b/click` |
-| 50 | bit 3 | `/input/y/touch` / `/input/b/touch` |
-| 50 | bit 4 | `/input/joystick/click` |
-| 50 | bit 6 | only logged as `kTriggerTouch` |
-| 51 | uint8, `0x80` = centre | `/input/joystick/y` = (b − 128) / 128 (b > 0x80 gets +1, so 0xFF → +1.0) |
-| 52 | uint8, `0x80` = centre | `/input/joystick/x`, same scaling |
-| 51/52 | either ≠ `0x80` | `/input/joystick/touch` |
-| 53 | uint8 | `/input/trigger/value` = b / 255; `/input/trigger/click` = (b == 255); `/input/trigger/touch` = (b ≠ 0) |
-| 54 | uint8 | `/input/grip/value` = b / 255; `/input/grip/click` = (b == 255); `/input/grip/touch` = (b ≠ 0) |
+| byte | bits / value | meaning | status |
+|------|--------------|---------|--------|
+| 49 | bit 0 | **grip click** (digital, with hysteresis: sets at grip = 255, can stay set while the value falls) | verified; not in Pico's map (it uses grip == 255) |
+| 49 | bit 4 | system / home button (pressed on the right controller) | verified |
+| 49 | bit 5 | menu button (pressed on the left controller) | verified |
+| 50 | bit 0 | X (left) / A (right) click | verified |
+| 50 | bit 2 | Y (left) / B (right) click | verified |
+| 50 | bit 4 | thumbstick click | verified |
+| 50 | bit 6 | set **exactly when trigger ≠ 0** (Pico logs it as `kTriggerTouch`) | verified: not a capacitive sensor |
+| 50 | bits 1, 3 | X/A and Y/B touch in Pico's map | **never set**: resting a thumb on A does nothing; these controllers have no touch sensors |
+| 51 | uint8, `0x80` centre | thumbstick **y, +1 = pushed forward**: (b − 128) / 128, +1 above centre so `0xFF` → +1.0 | verified (full 0..255 range) |
+| 52 | uint8, `0x80` centre | thumbstick **x, +1 = right**, same scaling | verified |
+| 53 | uint8 | trigger 0..255 | verified (smooth, reaches 255) |
+| 54 | uint8 | grip 0..255 | verified; ramps 0 → 255 within ~30 ms, behaves more like an animated button than an analog axis |
 
-Idle controllers read `00 00 80 80 00 00` here (joystick centred), in every capture.
+Idle: `00 00 80 80 00 00`. Pico's driver derives the rest: trigger click = (value == 255), trigger
+touch = (value ≠ 0), thumbstick touch = (x or y ≠ `0x80`), grip touch = (value ≠ 0). The stick
+axes match OpenXR's convention as they are.
 
-**Conflict to resolve:** an August Linux test (a cued capture, 7 s per control held)
-concluded that no byte behaves like a button. But the August Windows capture shows byte 53 of the
-`0x22` stream briefly at `0x04` and `0x20` (a lightly touched trigger fits), and Pico's driver reads
-input from exactly these bytes. Re-test on Linux with a plain dump of bytes 49..54 while pressing
-each control; if they stay idle, look for a command that enables input (the `eo3` parameters are the
-first suspect). The earlier UDP-port hypothesis (`RVRPlugin.ini` ports) is probably moot: those
-belong to Pico Link's Wi-Fi streaming path.
+The August 2026 Linux test that found "no byte behaves like a button" was wrong: it read 31..50 as
+one int16 block and took the input bytes for sign-extension bytes. The Windows capture also shows
+input: byte 54 (grip) of the `0x22` stream ramps `00 15 1c 20 21 04 00` at t = 11.45 s.
+
+### Controller pose (measured 2026-12-23)
+
+- **Frame**: the raw controller pose is already aim-like: held like a laser pointer aimed at the
+  horizon, controller −Z points forward, +Y up, +X right (`tools/pico-controller-test.py motion`).
+- **Pose components** from Pico's render-model files (`rendermodels/pico_neo3_*controller/*.json`,
+  `component_local` relative to the raw pose, same for left and right):
+  `tip` origin (0, −0.010, −0.007) m, rotated −1.282° about X; `handgrip` origin
+  (0, 0.003, 0.097) m, rotated 5.037° about X; also `base` (0, −0.014, 0.174), (−0.821°, −180°, 0)
+  and `front` (0, −0.010, −0.007), −55° about X. SteamVR's OpenXR layer uses `tip` for aim and
+  `handgrip` for grip when no `openxr_*` components exist.
+- **Angular velocity (43..48)** is in the **world frame** (unlike the HMD's head-frame gyro) and
+  **lags the pose by ~4 samples (~16 ms)**: correlation with the quaternion's world-frame rate
+  0.95–0.97 at that lag, least-squares scale ~0.8 (0.86–0.90 / 0.68–0.85 body frame). It looks
+  filtered; the pose itself may be predicted by the headset.
+- **Repeats**: while held, ~20 % of the reports repeat the previous pose byte for byte (bytes
+  3..54 identical), almost none while lying still. Distinct poses come every 4–5 ms (some 8 ms).
+- **Sleep**: lying still on a table, a controller kept updating its pose for 30 s (0.03 mm
+  drift), so "stopped changing for 0.5 s" means asleep only after a longer idle time (not timed).
+- Byte 1 is always 5 on controllers (battery level on a 0..5 scale? untested), byte 2's low five
+  bits always 2, byte 63 copies the HMD's IPD byte.
 
 ### Heartbeat (type 3: `0x61` idle, `0x62` awake)
 

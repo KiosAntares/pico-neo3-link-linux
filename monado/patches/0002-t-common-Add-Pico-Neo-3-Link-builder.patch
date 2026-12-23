@@ -1,7 +1,7 @@
 From 9ed2cf50719b7e4f2bb4bd0365026b42afca4909 Mon Sep 17 00:00:00 2001
 From: Kios Antares <23299592+KiosAntares@users.noreply.github.com>
 Date: Tue, 22 Dec 2026 19:11:38 +0100
-Subject: [PATCH 2/2] t/common: Add Pico Neo 3 Link builder
+Subject: [PATCH 2/4] t/common: Add Pico Neo 3 Link builder
 
 Finds the headset in the prober's USB device list, opens its HID
 interface through the prober and passes on the USB serial number.

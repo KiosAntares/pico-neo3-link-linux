@@ -4,18 +4,31 @@ Ordered roughly by value. Each item says what is known, what to try, and how to 
 
 ## Controllers
 
-1. **Is controller input in bytes 49..54?** Pico's driver says yes (full map in
-   `docs/hid-protocol.md`); an August Linux test said no. Test: wake the pipe (or run alongside the
-   driver, hidraw readers each get a copy), print bytes 49..54 of the `0x22` / `0x42` reports while
-   pressing trigger, grip, A/B/X/Y, moving and clicking the stick, menu/system. Expect idle
-   `00 00 80 80 00 00`. If nothing moves, compare the wake writes with what Pico's driver sends at
-   controller connect (search the decompile for other `hid_write` callers) — the `eo3` parameters
-   are the first suspect.
-2. **Left/right**: Pico's code maps type 1 (`0x22`) to index 0 with X/Y buttons and type 2 (`0x42`)
-   to index 1 with A/B, i.e. `0x22` = left, `0x42` = right. Verify by holding one controller.
-3. **Haptics**: no output command known. Look for `hid_write` callers / "vibrat" / "haptic" strings
-   in the decompiled driver.
-4. Controller pose quality, sleep/wake behaviour (they freeze when put down), battery byte.
+Answered 2026-12-23 (details in `docs/hid-protocol.md`): input is in bytes 49..54 and follows
+Pico's map (plus a grip-click bit, minus the touch bits); `0x22` = left, `0x42` = right; the
+vibration command is known and works; the raw pose is aim-like and Pico's render model gives the
+grip and aim offsets. Still open:
+
+1. **Driver support**: done in the main port on 2026-12-23 (`docs/monado-driver.md`, tested with
+   `hello_xr`), then in games: a full Beat Saber session (native OpenXR through Proton) and a
+   short Derail Valley test (OpenVR through xrizer and Proton) worked, with vibration on hits.
+   Beat Saber sent ~249 000 vibration requests, ~204 000 of them stops (amplitude 0); the driver
+   now writes a stop only while a pulse may still be running (not yet tested on the headset).
+   Still to try: an app that suggests the Pico profile itself.
+2. **Grip and aim offsets in practice**: grip checked 2026-12-23 — `hello_xr`'s hand cube (drawn
+   at the grip pose) sat in the palm. In Beat Saber the sabers and the menu pointer matched the
+   controllers in hand, but which pose the game draws them from is not known, so the aim pose is
+   not confirmed on its own. Low risk: its offset comes from Pico's render model, like the
+   grip's.
+3. **Angular velocity**: world frame, ~16 ms behind the pose, scale ~0.8. For prediction either
+   use it with that delay in mind or derive the rate from the pose history; compare both.
+4. Smaller items:
+   - **Sleep**: how long a still controller takes to freeze (more than 30 s), and what a
+     switched-off controller sends (stream stops? frozen pose?).
+   - Byte 1 = 5 on controllers: battery on a 0..5 scale? Watch it drop over a long session.
+   - Vibration bytes 2..4 (`65 6F 33`): zeroing them still vibrated but felt different. Keep
+     Pico's bytes; try other values only if it ever matters.
+   - Why the report rate is sometimes 200 Hz and sometimes up to 250 Hz (4 ms steps).
 
 ## Display
 
@@ -60,10 +73,11 @@ Ordered roughly by value. Each item says what is known, what to try, and how to 
 16. Constant **sensor-to-arrival latency** is unmeasured (the mapped timestamp is the arrival of a
     "zero-delay" report). Prediction under-compensates by that amount.
 17. Linear acceleration field (37..42): frame and reference point not established.
-18. Status byte 1: battery? (HMD 46 → 42 → 44 in August, 94 after hours on USB in December;
-    controllers always 5.) Compare with the battery shown in the headset UI.
-19. The wake report parameters (`eo3`, 0.1 / 1.0 / 0.16 / 1): try variations and see what changes
-    (rate? smoothing? prediction?). Which of the three writes are required?
+18. Status byte 1: battery? (HMD 46 → 42 → 44 in August, 94 after hours on USB on Dec 22, 100 on
+    Dec 23; controllers always 5.) Compare with the battery shown in the headset UI.
+19. ~~The wake report parameters (`eo3`, 0.1 / 1.0 / 0.16 / 1)~~ answered 2026-12-23: the third
+    write is a vibration pulse (0.1 s, amplitude 0.16, right controller); only `AA 00 00` and
+    `AA 00 01` are needed to start the streams.
 
 ## Type-4 reports
 

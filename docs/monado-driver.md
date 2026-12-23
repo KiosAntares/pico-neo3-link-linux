@@ -1,14 +1,15 @@
 # The Monado driver
 
-An in-tree Monado driver, `drv_pico`, for the Pico Neo 3 Link in DisplayPort mode: HMD only. It
-exists in two forms:
+An in-tree Monado driver, `drv_pico`, for the Pico Neo 3 Link in DisplayPort mode: the HMD and,
+in the main port only (since 2026-12-23), both controllers. It exists in two forms:
 
 - **The main port** (`monado/patches/*.patch` onto Monado `main`): the lean version, in Monado's
   commit style. **The default build since 2026-12-22**, in daily testing. See "Monado `main` port"
   below.
 - **The legacy driver** (`monado/pico/` + `apply-to-monado.py`, Monado v25.1.0): the version it
   was developed in, with experiment switches. Daily-usable (Assetto Corsa at 90 Hz, 2026-12-22).
-  Selected with `PICO_MONADO=legacy`. Most of this file describes it; the lens model and the
+  HMD only, and it still sends the old third start report (a vibration pulse for the right
+  controller). Selected with `PICO_MONADO=legacy`. Most of this file describes it; the lens model and the
   pose handling are the same in both.
 
 ## Files
@@ -51,7 +52,8 @@ Kios Antares.
 `pico_hmd_create()`:
 1. Find the hidraw node (`HID_ID=0003:00002D40:00000016` in `/sys/class/hidraw/*/device/uevent`),
    open with `os_hid_open_hidraw()`.
-2. Write the three wake reports (`docs/hid-protocol.md`).
+2. Write the three wake reports (`docs/hid-protocol.md`; the third is a vibration pulse, not
+   needed — the main port sends only the first two).
 3. `pico_read_calibration()`: read for ≤ 2.5 s until one HMD report (IPD, byte 63) and one
    heartbeat (12 calibration floats) are seen. Falls back to zero offsets / 63.4 mm with an error
    log.
@@ -125,25 +127,59 @@ Monado / scripts:
 
 Branch `pico-neo3` in `~/.cache/pico-monado/monado-main` (a cache: the durable copy is
 `monado/patches/*.patch`, made with `git format-patch e0c88414..pico-neo3`; apply with `git am` on
-a `main` checkout). Two commits in Monado's commit style:
+a `main` checkout). Four commits in Monado's commit style:
 
 1. `d/pico: Add Pico Neo 3 Link HMD driver`: `src/xrt/drivers/pico/` + the root and drivers
    `CMakeLists.txt` (option `XRT_BUILD_DRIVER_PICO`, depends on Linux + internal HID).
 2. `t/common: Add Pico Neo 3 Link builder`: `target_builder_pico.c` + the target CMake,
    `target_builder_interface.h`, `target_lists.c`.
+3. `a/bindings: Rebind Touch and simple controller bindings to the Pico Neo 3 controller`: two
+   entries in `src/xrt/auxiliary/bindings/rebindings/` (copies of the Pico 4 ones; the two
+   profiles have the same inputs). Without them only apps that suggest the
+   `bytedance/pico_neo3_controller` or `khr/generic_controller` profile would get input.
+4. `d/pico: Add Pico Neo 3 controllers` (2026-12-23): the HID pipe, reader thread, device-clock
+   mapping and tracking origin move into a reference-counted `pico_system` (`pico_system.c`,
+   `pico_internal.h`) shared by the HMD and two `pico_controller` devices
+   (`pico_controller.c`); the builder opens all three through `pico_create_devices()`.
+
+### Controllers (main port)
+
+- Device `XRT_DEVICE_PICO_NEO3_CONTROLLER`, left/right hand roles, Monado's existing
+  `bytedance/pico_neo3_controller` inputs and `XRT_OUTPUT_NAME_PICO_NEO3_HAPTIC`.
+- Inputs from report bytes 49..54 (`docs/hid-protocol.md`): squeeze click from the grip-click bit,
+  trigger click at 255, trigger touch at > 0, thumbstick touch when off centre or clicked; X/Y/A/B
+  touch follow the clicks (no sensors).
+- Pose: repeated poses (~20 % while held) are skipped; velocities are pose differences over two
+  distinct samples, angular too (the report's angular velocity is world-frame and ~16 ms late);
+  same history, prediction cap (60 ms) and 0.5 s staleness rule as the HMD — an asleep or
+  switched-off controller reports no valid pose.
+- Grip = raw pose × `handgrip` (0, 0.003, 0.097 m, 5.037° about X), aim = raw pose × `tip`
+  (0, −0.010, −0.007 m, −1.282°): the pose components of Pico's controller render model.
+- Haptics: one report per pulse (`AA 01 65 6F 33` + duration, frequency, amplitude, index),
+  duration clamped to 0.03..10 s (`XRT_MIN_HAPTIC_DURATION` → 0.03 s), frequency at least 1,
+  amplitude 0..1; Monado's stop (all zeros) becomes amplitude 0, which stops the motor. A stop is
+  only written while a pulse may still be running (its duration + 100 ms for USB latency and a
+  possible firmware minimum): Beat Saber sent ~204 000 stops among ~249 000 requests, nearly all
+  to an idle motor.
+- Tested 2026-12-23: `hello_xr` (Touch/simple bindings only) bound to the Neo 3 profile, its hand
+  cubes followed the controllers and sat in the palm, squeeze vibrated, menu quit the session. A
+  full Beat Saber session (native OpenXR via Proton) and a short Derail Valley test (OpenVR
+  through xrizer) worked: poses, buttons, vibration on hits. Not yet tried: apps that suggest the
+  Pico profile themselves, the aim pose on its own.
 
 Differences from the daily driver (`monado/pico/`), which stays as is:
 
 - Discovery through the prober: the builder finds `2d40:0016` with `u_builder_find_prober_device`,
   opens interface 3 with `xrt_prober_open_hid_interface` and reads the USB serial;
-  `pico_hmd_create(hid, serial)` owns the handle. No `/sys` scan, no `pico_hmd_present()`; builder
-  priority 0 like other real HMDs.
+  `pico_create_devices(hid, serial, ...)` owns the handle (`pico_hmd_create(hid, serial)` before
+  the controllers). No `/sys` scan, no `pico_hmd_present()`; builder priority 0 like other real
+  HMDs.
 - Only `PICO_LOG` is left. Gone: the legacy and panotools models, every `PICO_DIST_*`, `PICO_FOV_DEG`,
   `PICO_EYES_LEFT_TOP`, `PICO_PREDICT`, `PICO_GYRO`, `PICO_VEL_SAMPLES`, `PICO_OPTICAL_OFFSETS`,
   `PICO_IPD_MM`, `PICO_IPD_FALLBACK_MM` (always: prediction, gyro, 2-sample velocity, calibration,
   headset IPD or 63.4 mm).
 - Device clock read as uint64 BE at bytes 55..62, no wrap logic.
-- `os_thread_helper_init` first, so every error path can call destroy;
+- Thread helper and HID handle in the reference-counted `pico_system`, released by the last device;
   `u_device_populate_function_pointers`; `XRT_TRACKING_TYPE_OTHER`; serial from USB.
 - No radial corner clamp (UVs may leave the texture; see "Panel corners" below).
 
@@ -154,7 +190,7 @@ harness ran both drivers' `pico_setup_*` and `compute_distortion` for three IPD 
 81 sample points with one unit's calibration, and the outputs matched exactly. The later rewrite
 of the zone constants in millimetres (2026-12-22) moved the lens axes by float rounding only
 (under 1e-5 px), in both drivers.
-Headset test: pending (it became the default build on 2026-12-22 for exactly that).
+Headset test: the HMD in daily use since 2026-12-22; controllers tested 2026-12-23 (above).
 
 Build and run: `tools/pico-vr.sh build` clones Monado (blobless) into
 `~/.cache/pico-monado/monado-main` if needed, checks out `monado/patches/BASE` as branch
@@ -195,4 +231,4 @@ Open items:
   could follow the EDID's preferred mode.
 - Eye-to-head z offset (+0.038 m in Pico's driver): not added; nothing looks wrong without it.
 - A visibility mask for the lens circle (`get_visibility_mask`), which also saves GPU time.
-- Controllers (`hid-protocol.md`, `open-questions.md`).
+- Controllers: the remaining questions are in `open-questions.md`.

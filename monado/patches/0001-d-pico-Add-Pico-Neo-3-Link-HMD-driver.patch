@@ -1,7 +1,7 @@
 From b88e711d19f76441a6fedd67f300921c7337a63c Mon Sep 17 00:00:00 2001
 From: Kios Antares <23299592+KiosAntares@users.noreply.github.com>
 Date: Tue, 22 Dec 2026 19:11:28 +0100
-Subject: [PATCH 1/2] d/pico: Add Pico Neo 3 Link HMD driver
+Subject: [PATCH 1/4] d/pico: Add Pico Neo 3 Link HMD driver
 
 The Pico Neo 3 Link is a standalone headset with a PC mode: plugged in
 over DisplayPort and USB, it shows the PC's image on its panels and

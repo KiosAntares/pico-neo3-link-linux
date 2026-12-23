@@ -4,9 +4,11 @@
 
 | tool | what it does | root? |
 |------|--------------|-------|
-| `pico-vr.sh` | `check` / `build` / `run` / `serve` / `pose` / `stop` (see `linux-setup.md`). `build` needs Nix and builds Monado `main` with `monado/patches/` (`PICO_MONADO=legacy`: 25.1.0 with `monado/pico/`); `serve`/`run` stop and restore a running WiVRn user service. | no |
+| `pico-vr.sh` | `check` / `build` / `run` / `serve` / `pose` / `stop` (see `linux-setup.md`). `build` needs Nix and builds Monado `main` with `monado/patches/` (`PICO_MONADO=legacy`: 25.1.0 with `monado/pico/`); `serve`/`run` stop and restore a running WiVRn user service; `run` takes `hello_xr` from the same nixpkgs as the build (an older one fails with "GLIBC_2.xx not found"). | no |
 | `xr-launch.sh` | Steam launch wrapper: points the game at the Pico Monado build whose service is running (main or legacy) or at WiVRn, shares the IPC socket with pressure-vessel, works around Proton's winewayland OpenXR bug | no |
 | `pico-pose-monitor.py` | live HMD pose line; runs alongside the driver (every hidraw reader gets every report) | no |
+| `pico-controllers.py` | prints a line per controller input change (decoded bytes 49..54, tracking/asleep); `--buzz left/right` sends a vibration, `-r` records raw reports, `--replay` decodes a recording; runs alongside the driver with `--no-wake` | no |
+| `pico-controller-test.py` | guided controller tests with a countdown and a vibration cue per step, raw recording plus step markers: `motion` (pose frame, gyro, rest), `buttons`, `haptics` (numbered pulses) | no |
 | `pico-dp-probe.sh` | DPCD and DSC caps over AUX, the raw EDID over I2C-over-AUX, amdgpu's debugfs DSC state; saves to `captures/` | yes |
 | `pico-edid-live.sh` | load or reset a debugfs EDID override and force re-detection (amdgpu `trigger_hotplug`, else `status` detect) | yes |
 | `make-pico-edid.py` | build the dual-mode (90 + 72 Hz) EDID with the HMD block from two raw EDIDs | no |
@@ -17,7 +19,7 @@ The root tools find the headset's connector by its EDID (or take it as an argume
 
 ## Monado (`monado/`)
 
-`patches/` is the driver as two `git am` patches for Monado `main` at the commit in `patches/BASE`
+`patches/` is the driver as four `git am` patches for Monado `main` at the commit in `patches/BASE`
 (the default build). `pico/` is the older version for Monado 25.1.0, with
 experiment switches; `apply-to-monado.py` grafts it into a 25.1.0 tree. See `monado-driver.md`.
 

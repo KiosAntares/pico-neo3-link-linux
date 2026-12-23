@@ -8,7 +8,10 @@ details (such as the connector name `DP-3`) are marked as such.
 - Native DisplayPort image, 1832 x 1920 per eye, **72 Hz** (any GPU) or **90 Hz** (GPU with DSC).
 - 6-DoF head tracking from the headset's own inside-out tracking, over USB, with pose prediction.
 - Pico's own lens distortion, chromatic correction and per-unit lens calibration.
-- **No controllers** yet (input is probably on the same USB pipe; not wired up).
+- **Controllers** (default build only, since 2026-12-23): poses, buttons, trigger, grip, stick and
+  vibration, as the Pico Neo 3 controller profile; apps that only know Oculus Touch or the simple
+  controller get them mapped. Tested with `hello_xr`, Beat Saber (OpenXR) and Derail Valley
+  (OpenVR through xrizer). The legacy build (`PICO_MONADO=legacy`) is HMD only.
 - Compared with streaming over Wi-Fi (WiVRn): much sharper, and 72 Hz over DP felt about as
   comfortable as 120 Hz over Wi-Fi — latency matters more than refresh rate.
 
