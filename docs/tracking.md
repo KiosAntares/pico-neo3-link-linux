@@ -39,8 +39,8 @@ The minimum strips USB/scheduling delay; two alternating 1 s buckets let the off
 "zero-delay" report — the true sensor time is earlier by an unknown constant (fusion + USB latency),
 which prediction then cannot account for; that constant has not been measured.
 
-(The legacy driver reads only the low 40 bits, bytes 58..62, and detects wraps itself — equivalent
-to reading the 64-bit value, which is what the main port does.)
+(The retired v25.1.0 driver read only the low 40 bits, bytes 58..62, and detected wraps itself —
+equivalent to reading the 64-bit value, which is what the driver does now.)
 
 ## Prediction
 
@@ -49,7 +49,7 @@ age then varied 0–5 ms from frame to frame; at 72 Hz it went unnoticed, at 90 
 "a bit choppier / less consistent". (200 Hz samples against a 90 Hz refresh beat at 2.2 samples per
 frame.)
 
-Now (`pico_read_thread`, `pico_hmd_get_tracked_pose`):
+Now (`pico_hmd_handle_report`, `pico_hmd_get_tracked_pose`):
 
 - Each report is pushed into Monado's `m_relation_history` with its mapped timestamp and
   velocities.
@@ -59,7 +59,7 @@ Now (`pico_read_thread`, `pico_hmd_get_tracked_pose`):
 - **Angular velocity = the headset's gyro** (bytes 43..48, int16 BE / 100 rad/s, head frame),
   rotated into the world frame with the sample's orientation (Monado's history expects world-frame
   angular velocity and converts back to body frame for integration).
-- **Linear velocity = position difference** over `PICO_VEL_SAMPLES` samples (default 2 = 10 ms).
+- **Linear velocity = position difference** over 2 samples (8–10 ms).
   The reported velocity (bytes 31..36) is not used because it is the IMU's velocity, ~6 cm from the
   tracked point (see below). Position prediction matters little: 0.2 m/s for 25 ms is 5 mm, and the
   curvature error is well under a millimetre.
@@ -70,11 +70,10 @@ perfect": a finite difference describes the motion half a baseline ago, so on a 
 keeps pointing along the old direction. Switching to the gyro (no lag) fixed it: "I'd say perfect
 now".
 
-| env var | default | effect |
-|---------|---------|--------|
-| `PICO_PREDICT` | 1 | 0 = old behaviour, newest sample regardless of the requested time |
-| `PICO_GYRO` | 1 | 0 = angular velocity from quaternion differences instead of the gyro |
-| `PICO_VEL_SAMPLES` | 2 | baseline (in 5 ms samples, 1..7) for the position-difference velocity |
+These comparisons were made with switches of the retired v25.1.0 driver (`PICO_PREDICT=0`: newest
+sample regardless of the requested time; `PICO_GYRO=0`: angular velocity from quaternion
+differences; `PICO_VEL_SAMPLES`: the position-difference baseline). The driver has no switches:
+prediction, gyro and the 2-sample baseline are always on.
 
 ## The kinematic fields, validated
 

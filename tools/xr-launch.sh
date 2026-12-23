@@ -13,7 +13,8 @@ RUN="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 ROOT="${PICO_MONADO_DIR:-$HOME/.cache/pico-monado}"
 
 # The game must load the client library of the build whose monado-service is
-# running (main or legacy, see pico-vr.sh), so take the build from the service.
+# running (PICO_MONADO_BUILD can point pico-vr.sh at another build), so take the
+# build from the service.
 service_build() {
 	local pid exe
 	pid=$(pgrep -x monado-service | head -1) || return 1
@@ -27,7 +28,7 @@ service_build() {
 if [ -n "${PICO_MONADO_BUILD:-}" ]; then
 	BUILD="$PICO_MONADO_BUILD"
 elif ! BUILD=$(service_build); then
-	[ "${PICO_MONADO:-main}" = legacy ] && BUILD="$ROOT/monado/build" || BUILD="$ROOT/monado-main/build"
+	BUILD="$ROOT/monado-main/build"
 fi
 
 share() {

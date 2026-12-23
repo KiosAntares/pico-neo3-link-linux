@@ -8,10 +8,10 @@ details (such as the connector name `DP-3`) are marked as such.
 - Native DisplayPort image, 1832 x 1920 per eye, **72 Hz** (any GPU) or **90 Hz** (GPU with DSC).
 - 6-DoF head tracking from the headset's own inside-out tracking, over USB, with pose prediction.
 - Pico's own lens distortion, chromatic correction and per-unit lens calibration.
-- **Controllers** (default build only, since 2026-12-23): poses, buttons, trigger, grip, stick and
+- **Controllers** (since 2026-12-23): poses, buttons, trigger, grip, stick and
   vibration, as the Pico Neo 3 controller profile; apps that only know Oculus Touch or the simple
   controller get them mapped. Tested with `hello_xr`, Beat Saber (OpenXR) and Derail Valley
-  (OpenVR through xrizer). The legacy build (`PICO_MONADO=legacy`) is HMD only.
+  (OpenVR through xrizer).
 - Compared with streaming over Wi-Fi (WiVRn): much sharper, and 72 Hz over DP felt about as
   comfortable as 120 Hz over Wi-Fi — latency matters more than refresh rate.
 
@@ -23,7 +23,7 @@ details (such as the connector name `DP-3`) are marked as such.
 - Kernel with the headset marked `non_desktop` (EDID override below, or a future kernel quirk).
 - Monado with this driver (`docs/monado-driver.md`).
 - The headset in "Link" / DisplayPort mode with the Link cable.
-- Optional: a second USB-C cable to the headset's other port for adb (IPD fallback, debugging).
+- Optional: a second USB-C cable to the headset's other port for adb (debugging).
 
 ## 1. Mark the headset as a VR display (EDID override)
 
@@ -94,10 +94,7 @@ cmake -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo && cmake --build build -j
 
 The configure summary must show `DRIVER_PICO: ON` and, on Wayland, `WAYLAND_DIRECT: ON`.
 
-The older driver for Monado 25.1.0 is still there: `PICO_MONADO=legacy tools/pico-vr.sh build`
-(fetches `nixpkgs#monado.src` and grafts `monado/pico/` in with `monado/apply-to-monado.py`), and
-`PICO_MONADO=legacy` with `serve`/`run` to use it. `tools/pico-vr.sh check` lists every
-precondition with ok/FAIL.
+`tools/pico-vr.sh check` lists every precondition with ok/FAIL.
 
 ## 4. Run
 
@@ -113,14 +110,13 @@ restore it on exit; wait for the DP link to be stable before starting Monado; re
 still finds no connector. The scripts find the headset's connector by its EDID; set
 `PICO_DP_CONNECTOR` to override. Logs: `~/.cache/pico-monado/logs/`.
 
-Apps: point OpenXR at the build — `XR_RUNTIME_JSON=~/.cache/pico-monado/monado-main/build/openxr_monado-dev.json`
-(`monado/build/` for the legacy one).
+Apps: point OpenXR at the build — `XR_RUNTIME_JSON=~/.cache/pico-monado/monado-main/build/openxr_monado-dev.json`.
 
 ## 5. Steam / Proton games
 
 Launch options: `/path/to/tools/xr-launch.sh %command%`. It detects whether the Pico Monado or
 WiVRn is running and sets:
-- `XR_RUNTIME_JSON` to the build whose `monado-service` is running (main or legacy);
+- `XR_RUNTIME_JSON` to the build whose `monado-service` is running;
 - `PRESSURE_VESSEL_FILESYSTEMS_RW` so the game's container can reach Monado's IPC socket;
 - **unsets `PROTON_ENABLE_WAYLAND`** when a headset is present: Proton 11's winewayland never
   advertises `VK_WINE_openxr_device_extensions`, so D3D12 games die at startup with a real headset;
@@ -146,7 +142,6 @@ with `XRT_COMPOSITOR_DESIRED_MODE`.
 | `XRT_ERROR_IPC_SERVICE_ALREADY_RUNNING` | previous monado-service still exiting (it is slow on SIGTERM) or WiVRn running; `pico-vr.sh stop` |
 | `epoll_ctl(stdin) failed` | run monado-service with `XRT_NO_STDIN=1` |
 | no head tracking, `no HMD report within 2.5 s` | headset asleep / not in DP mode (only the 1 Hz heartbeat arrives); wake it and restart |
-| double images on near objects | eyes swapped (`PICO_EYES_LEFT_TOP` set?) |
 | game dies at start with a headset connected (Proton) | `PROTON_ENABLE_WAYLAND` — use `xr-launch.sh` |
 | `monado-service` fails to start after a `nix-collect-garbage` | build lost its libraries; `pico-vr.sh build` (uses a GC-rooted dev shell now) |
 | `vkRegisterDisplayEventEXT: VK_ERROR_OUT_OF_HOST_MEMORY` | harmless |

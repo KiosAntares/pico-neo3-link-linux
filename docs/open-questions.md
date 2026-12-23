@@ -9,7 +9,7 @@ Pico's map (plus a grip-click bit, minus the touch bits); `0x22` = left, `0x42` 
 vibration command is known and works; the raw pose is aim-like and Pico's render model gives the
 grip and aim offsets. Still open:
 
-1. **Driver support**: done in the main port on 2026-12-23 (`docs/monado-driver.md`, tested with
+1. **Driver support**: done on 2026-12-23 (`docs/monado-driver.md`, tested with
    `hello_xr`), then in games: a full Beat Saber session (native OpenXR through Proton) and a
    short Derail Valley test (OpenVR through xrizer and Proton) worked, with vibration on hits.
    Beat Saber sent ~249 000 vibration requests, ~204 000 of them stops (amplitude 0); the driver
@@ -44,8 +44,9 @@ grip and aim offsets. Still open:
    Not needed so far; try `setcap cap_sys_nice+ep` on the binary (or a wrapper) if frame pacing
    suffers under load.
 9. Does the headset work as a **USB audio device** in DP mode (3 audio-class interfaces)? Untested.
-10. What happens when the headset **sleeps mid-session** (proximity sensor)? DP disconnects; does
-    Monado survive, does the lease come back?
+10. ~~What happens when the headset sleeps mid-session?~~ Works in practice: taking the headset
+    off and putting it back during a session has been done many times without trouble. What
+    exactly happens on the DP link meanwhile was not looked at.
 
 ## Optics
 

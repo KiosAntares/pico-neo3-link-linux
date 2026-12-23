@@ -11,22 +11,19 @@
 # `run` stops the wivrn user service (it contends for Monado's IPC socket) and
 # restarts it on exit, including on Ctrl-C.
 #
-# Two builds exist side by side. The default is Monado main with the driver as
-# patches (monado/patches/*.patch, applied as git commits).
-# PICO_MONADO=legacy selects Monado 25.1.0 with monado/pico/, the older driver
-# that still has the experiment switches (PICO_PREDICT, PICO_GYRO, ...).
+# The build is Monado main with the driver as patches (monado/patches/*.patch,
+# applied as git commits).
 
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(dirname "$HERE")"
 ROOT="${PICO_MONADO_DIR:-$HOME/.cache/pico-monado}"
-FLAVOR="${PICO_MONADO:-main}"
-case "$FLAVOR" in
-	main) SRC="$ROOT/monado-main" ;;
-	legacy) SRC="$ROOT/monado" ;;
-	*) echo "PICO_MONADO must be 'main' or 'legacy', not '$FLAVOR'" >&2; exit 2 ;;
-esac
+if [ "${PICO_MONADO:-main}" != main ]; then
+	echo "PICO_MONADO=$PICO_MONADO: the Monado 25.1.0 build was retired, only main is left" >&2
+	exit 2
+fi
+SRC="$ROOT/monado-main"
 PATCHES="$REPO/monado/patches"
 MONADO_GIT="https://gitlab.freedesktop.org/monado/monado.git"
 # PICO_MONADO_BUILD runs any other Monado build for check/run/serve.
@@ -52,33 +49,6 @@ find_hidraw() {
 		fi
 	done
 	return 1
-}
-
-# The lens model needs the IPD stop: the lenses move with the slider, and the
-# headset reports the stops as 57.4 / 63.4 / 69.4 mm. adb (the headset's second
-# USB port, 2d40:00b7) gives the live sensor value.
-detect_ipd() {
-	# The driver reads the IPD from the headset itself (HMD report byte 63, as
-	# Pico's Windows driver). adb is only a fallback for when that report is late,
-	# and only the legacy driver takes one.
-	[ "$FLAVOR" = legacy ] || return 0
-	if [ -n "${PICO_IPD_MM:-}" ]; then
-		ok "IPD ${PICO_IPD_MM} mm forced by PICO_IPD_MM (overrides the headset)"
-		export PICO_IPD_MM
-		return
-	fi
-	local raw
-	local -a adb=(adb)
-	command -v adb >/dev/null 2>&1 || adb=(nix shell nixpkgs#android-tools --command adb)
-	# Without PICO_ADB_SERIAL adb talks to the only device it sees, if there is one.
-	[ -n "${PICO_ADB_SERIAL:-}" ] && adb+=(-s "$PICO_ADB_SERIAL")
-	raw=$(timeout 60 "${adb[@]}" shell getprop sys.pxr.ipd.distance.value 2>/dev/null | tr -d '\r')
-	if [[ "$raw" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
-		export PICO_IPD_FALLBACK_MM="$raw"
-		ok "IPD fallback $raw mm over adb (the headset's own report wins when it arrives)"
-	else
-		warn "no IPD over adb; the driver relies on the headset's report (63.4 mm if none)"
-	fi
 }
 
 # The headset's DRM connector (e.g. DP-3): PICO_DP_CONNECTOR if set, else the
@@ -154,7 +124,7 @@ do_check() {
 	fi
 
 	if [ -x "$BUILD/src/xrt/targets/service/monado-service" ]; then
-		ok "Monado built with the Pico driver (${PICO_MONADO_BUILD:+custom, }$FLAVOR): $BUILD"
+		ok "Monado built with the Pico driver${PICO_MONADO_BUILD:+ (custom)}: $BUILD"
 		# The build links against store paths from a dev shell, which a
 		# nix-collect-garbage can delete out from under it.
 		local f missing=0
@@ -163,11 +133,11 @@ do_check() {
 			ldd "$f" 2>/dev/null | grep -q "not found" && missing=1
 		done
 		if [ $missing -eq 1 ]; then
-			bad "the build's libraries are gone (garbage-collected?) — run: ${PICO_MONADO:+PICO_MONADO=$PICO_MONADO }$0 build"
+			bad "the build's libraries are gone (garbage-collected?) — run: $0 build"
 			fail=1
 		fi
 	else
-		bad "no Monado build at $BUILD — run: ${PICO_MONADO:+PICO_MONADO=$PICO_MONADO }$0 build"
+		bad "no Monado build at $BUILD — run: $0 build"
 		fail=1
 	fi
 
@@ -187,22 +157,6 @@ do_check() {
 }
 
 # ---------------------------------------------------------------- build ----
-# Monado 25.1.0 from nixpkgs with monado/pico/ grafted in.
-prepare_legacy() {
-	if [ ! -d "$SRC" ]; then
-		bold "fetching Monado 25.1.0 source"
-		nix build nixpkgs#monado.src -o "$ROOT/src-link" || return 1
-		mkdir -p "$SRC"
-		cp -a "$(readlink -f "$ROOT/src-link")/." "$SRC/" || return 1
-		chmod -R u+w "$SRC"
-	else
-		ok "source already at $SRC"
-	fi
-
-	bold "grafting the Pico driver in"
-	python3 "$REPO/monado/apply-to-monado.py" "$SRC" || return 1
-}
-
 # Monado main at monado/patches/BASE with the patches as commits on branch
 # pico-neo3. The patch series last applied is remembered, so a newer series in
 # the repo replaces it, but commits or edits made by hand in the checkout are
@@ -263,14 +217,7 @@ do_build() {
 	command -v nix >/dev/null || { red "nix not found"; return 1; }
 	mkdir -p "$ROOT"
 
-	local build_type
-	if [ "$FLAVOR" = main ]; then
-		prepare_main || return 1
-		build_type=RelWithDebInfo
-	else
-		prepare_legacy || return 1
-		build_type=Release
-	fi
+	prepare_main || return 1
 
 	# A build whose toolchain was garbage-collected cannot be reconfigured.
 	if [ -f "$BUILD/CMakeCache.txt" ]; then
@@ -286,7 +233,7 @@ do_build() {
 	# delete the libraries the build links against.
 	bold "building (this takes a few minutes the first time)"
 	nix develop nixpkgs#monado --profile "$ROOT/devshell" --command bash -c \
-		"cmake -S '$SRC' -B '$BUILD' -DCMAKE_BUILD_TYPE=$build_type && \
+		"cmake -S '$SRC' -B '$BUILD' -DCMAKE_BUILD_TYPE=RelWithDebInfo && \
 		 cmake --build '$BUILD' -j$(nproc)" 2>&1 | tail -20
 	[ -x "$BUILD/src/xrt/targets/service/monado-service" ] \
 		&& grn "built: $BUILD" || { red "build failed"; return 1; }
@@ -431,7 +378,6 @@ do_run() {
 		kill_monado || { red "could not stop the existing monado-service"; return 1; }
 	fi
 	trap cleanup EXIT INT TERM
-	detect_ipd
 
 	wait_for_dp || return 1
 	local svclog="$LOG/monado-$(date +%H%M%S).log"
@@ -482,7 +428,6 @@ do_serve() {
 		kill_monado || { red "could not stop it"; return 1; }
 	fi
 	trap cleanup EXIT INT TERM
-	detect_ipd
 
 	# Monado's default of 140% asks apps for 2565x2688 per eye, which is a lot
 	# for something like MSFS at 72Hz. 100% is the panel's own 1832x1920.

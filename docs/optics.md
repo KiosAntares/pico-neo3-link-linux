@@ -1,6 +1,6 @@
 # Pico Neo 3 Link: optics, distortion and stereo geometry
 
-Everything here is implemented in `monado/pico/pico_hmd.c` and was **confirmed in the headset on
+Everything here is implemented in the driver's `pico_hmd.c` and was **confirmed in the headset on
 2026-12-22** at the middle IPD zone (headset IPD 63.8 mm), in Assetto Corsa at 72 and 90 Hz:
 "basically perfect: no doubling, no warping, better aberration". The narrow and wide zones use the
 same code path with different constants and have **not** been tried in the headset yet.
@@ -59,7 +59,6 @@ view sideways) — easy to mistake for a pose bug; it is not.
 With the eyes swapped (the first driver version had left on top), distant objects still fuse but
 anything near cannot: in a car, the pillars, mirrors and dashboard (all in the periphery) showed
 **double images**. Fixing the IPD/lens model alone did not help; swapping the strips did.
-`PICO_EYES_LEFT_TOP=1` restores the wrong layout for comparison.
 
 ## Distortion model
 
@@ -92,8 +91,7 @@ self-consistent.
 The round Fresnel cannot show the panel corners anyway (the Android SDK masks them with
 `stencilMeshRadius`). The driver evaluates f at `min(t, 0.9)` and lets corner samples fall outside
 the texture, where Monado's distortion pass samples **black** (its sampler is border-black; see
-"Panel corners" in `docs/monado-driver.md`). The `mesh.frag` patch in `monado/apply-to-monado.py`
-turned out to be inert: the default compute path never runs `mesh.frag`.
+"Panel corners" in `docs/monado-driver.md`). No compositor patch is needed.
 
 ## Chromatic aberration
 
@@ -152,8 +150,8 @@ each frustum side is derived from its own panel edge. Results for this unit:
 (For the right eye the first number is the nasal side; columns as the driver logs them.)
 
 The zone is chosen once at startup (moving the slider needs a restart of `serve`); the **render eye
-separation** follows byte 63 live. Lens-model IPD precedence in the driver: `PICO_IPD_MM` (forced)
-> headset byte 63 > `PICO_IPD_FALLBACK_MM` (adb, exported by `pico-vr.sh`) > 63.4 mm.
+separation** follows byte 63 live. The lens model takes the IPD from byte 63 of the first HMD
+report, or 63.4 mm (the middle stop) if none arrives within 2.5 s.
 
 ### Eye poses
 
@@ -182,9 +180,9 @@ at the outer detents (±3 mm per eye) is close to the PC driver's zone shift (2.
 
 - Evaluating the polynomial in eye-UV units (r = 0.5 at the edge) with plain powers and a corner
   "fit" factor: looked plausible, never right. The units were the problem; in tan-angle the even
-  form needs no fit. `PICO_DIST_LEGACY=1` and the `PICO_DIST_*` knobs still select those variants.
-- Solving the polynomial backwards (`PICO_DIST_SOLVE`): wrong direction, the forward mapping is
-  correct.
+  form needs no fit. (The retired v25.1.0 driver kept these variants behind `PICO_DIST_*`
+  switches.)
+- Solving the polynomial backwards: wrong direction, the forward mapping is correct.
 - The A7L rule file's coefficients and `lensSeparation 0.063`: a different product.
 - The 101° FOV from `RVRPlugin.ini`: Pico Link's streaming config, not the optics.
 - `libpxrhmdservice.so` is stripped; the decisive clue there was a log format string (`Override
